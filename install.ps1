@@ -502,13 +502,41 @@ function Install-WindowsDiskFilterDriver {
             $store.Close()
         }
 
+        # Sign local copy FIRST (avoids System32\drivers lock/UnknownError), preferring Windows SDK signtool.exe
+        $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+
+        $signedOk = $false
+        if ($signtool) {
+            $stOut = (& $signtool.FullName sign /fd SHA256 /s My /sm /sha1 $cert.Thumbprint $LocalDriverCopy 2>&1) | Out-String
+            if ($LASTEXITCODE -eq 0) {
+                $signedOk = $true
+            } else {
+                Write-Warn "signtool.exe returned exit $LASTEXITCODE ($($stOut.Trim())); trying Set-AuthenticodeSignature..."
+            }
+        }
+        if (-not $signedOk) {
+            $sigLocal = Set-AuthenticodeSignature -FilePath $LocalDriverCopy -Certificate $cert -HashAlgorithm SHA256
+            if ($sigLocal.Status -eq 'Valid') {
+                $signedOk = $true
+            } else {
+                Write-Warn "Set-AuthenticodeSignature status: $($sigLocal.Status) ($($sigLocal.StatusMessage))"
+            }
+        }
+
         # Stop running filter service cleanly via DriverUnload before replacing .sys
         Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
 
         Copy-Item -Path $LocalDriverCopy -Destination $SystemDriverPath -Force
-        $sig = Set-AuthenticodeSignature -FilePath $SystemDriverPath -Certificate $cert -HashAlgorithm SHA256
-        Write-Ok "Signed and deployed kernel filter: $SystemDriverPath ($($sig.Status))"
+        $verifySig = Get-AuthenticodeSignature -FilePath $SystemDriverPath
+        if ($verifySig.Status -eq 'Valid') {
+            Write-Ok "Signed and deployed kernel filter: $SystemDriverPath (Valid - SHA256)"
+        } else {
+            Write-Warn "Deployed $SystemDriverPath but signature status is: $($verifySig.Status) ($($verifySig.StatusMessage))"
+        }
     } catch {
         Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
         try {
@@ -520,10 +548,8 @@ function Install-WindowsDiskFilterDriver {
             Remove-Item -Path $oldDriverTmp -Force -ErrorAction SilentlyContinue
             Rename-Item -Path $SystemDriverPath -NewName "smbios-disk-filter.sys.old" -Force -ErrorAction SilentlyContinue
             Copy-Item -Path $LocalDriverCopy -Destination $SystemDriverPath -Force
-            if ($cert) {
-                $sig = Set-AuthenticodeSignature -FilePath $SystemDriverPath -Certificate $cert -HashAlgorithm SHA256
-                Write-Ok "Replaced in-use kernel filter on disk: $SystemDriverPath ($($sig.Status))"
-            }
+            $verifySig = Get-AuthenticodeSignature -FilePath $SystemDriverPath
+            Write-Ok "Replaced in-use kernel filter on disk: $SystemDriverPath ($($verifySig.Status))"
         }
     }
 
@@ -590,8 +616,9 @@ function Sync-WindowsRuntimeRegistry {
     Write-Step "Synchronizing Windows Registry telemetry (DEVICEMAP\Scsi, ComputerHardwareId, MachineGuid)..."
     $curr = Get-CurrentSmbiosSnapshot
 
-    # 1. Sync HKLM\HARDWARE\DEVICEMAP\Scsi\...\SerialNumber with the spoofed Win32_DiskDrive serial
-    if ($curr.DiskDrives.Count -gt 0 -and $curr.DiskDrives[0].SerialNumber) {
+    # 1. Sync HKLM\HARDWARE\DEVICEMAP\Scsi\...\SerialNumber ONLY when the disk filter is running
+    $drvRunning = (Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue).Status -eq 'Running'
+    if ($drvRunning -and $curr.DiskDrives.Count -gt 0 -and $curr.DiskDrives[0].SerialNumber) {
         $spoofDiskSer = $curr.DiskDrives[0].SerialNumber
         $regVal = if ($spoofDiskSer -match "_[0-9A-Fa-f]{8}\.$") { $spoofDiskSer } else { $spoofDiskSer.PadRight(20) + "_00000001." }
         Get-ChildItem "HKLM:\HARDWARE\DEVICEMAP\Scsi" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
