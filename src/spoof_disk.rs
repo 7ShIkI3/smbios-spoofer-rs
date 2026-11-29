@@ -713,8 +713,78 @@ unsafe fn patch_cached_driver_context(
     }
 }
 
+/// Interroge directement un contrôleur `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL` via la commande
+/// Admin `Identify Controller` (`Opcode = 0x06`, `CNS = 0x01`) lorsque `EFI_DISK_INFO_PROTOCOL`
+/// n'est pas exposé par le firmware UEFI (cas fréquent sur les BIOS AMI Aptio V / Intel VMD).
+#[cfg(target_os = "uefi")]
+unsafe fn query_nvme_pass_thru_controller(
+    nvme_ptr: *mut EfiNvmExpressPassThruProtocol,
+) -> Option<([u16; 64], [u16; 64])> {
+    if nvme_ptr.is_null() {
+        return None;
+    }
+
+    let mut pass_thru_fn = unsafe { (*nvme_ptr).pass_thru };
+    unsafe {
+        let slots_ptr = core::ptr::addr_of!(HOOKED_NVME_PASS_THRU);
+        for i in 0..MAX_HOOKED_NVME_PASS_THRU {
+            let slot = (*slots_ptr)[i];
+            if slot.active && slot.protocol_ptr == nvme_ptr as usize {
+                if let Some(orig) = slot.orig_pass_thru {
+                    pass_thru_fn = orig;
+                }
+                break;
+            }
+        }
+    }
+
+    #[repr(C, align(64))]
+    struct AlignedIdentifyBuf([u8; NVME_IDENTIFY_SIZE]);
+    let mut id_buf = AlignedIdentifyBuf([0u8; NVME_IDENTIFY_SIZE]);
+    let mut completion = [0u32; 4];
+
+    // CDW0: Opcode = 0x06 (Admin Identify), Flags = 0x01 (CDW10 valid), CNS = 0x01 (Controller)
+    let mut cmd = EfiNvmExpressCommand {
+        cdw0: 0x06,
+        flags: 0x01,
+        rsvd1: [0; 3],
+        nsid: 0,
+        cdw2: 0,
+        cdw3: 0,
+        cdw10: 1,
+        cdw11: 0,
+        cdw12: 0,
+        cdw13: 0,
+        cdw14: 0,
+        cdw15: 0,
+    };
+
+    let mut packet = EfiNvmExpressPassThruCommandPacket {
+        command_timeout: 5_000_000, // 500 ms in 100ns units
+        transfer_buffer: id_buf.0.as_mut_ptr() as *mut c_void,
+        transfer_length: NVME_IDENTIFY_SIZE as u32,
+        metadata_buffer: core::ptr::null_mut(),
+        metadata_length: 0,
+        queue_type: 0, // Admin Queue
+        rsvd: [0; 7],
+        nvme_cmd: &mut cmd as *mut EfiNvmExpressCommand,
+        nvme_completion: completion.as_mut_ptr() as *mut c_void,
+    };
+
+    let status = unsafe { pass_thru_fn(nvme_ptr, 0, &mut packet, core::ptr::null_mut()) };
+    if status == Status::SUCCESS {
+        let serial = parse_nvme_identify_serial(&id_buf.0);
+        let model = parse_nvme_identify_model(&id_buf.0);
+        if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
+            return Some((serial, model));
+        }
+    }
+    None
+}
+
 /// Capture le nombre de disques physiques et le numéro de série / modèle d'origine
-/// du premier disque détecté via `EFI_DISK_INFO_PROTOCOL` avant tout patch.
+/// du premier disque détecté via `EFI_DISK_INFO_PROTOCOL` ou `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL`
+/// avant tout patch.
 #[cfg(target_os = "uefi")]
 pub fn read_original_disks(
     first_serial: &mut [u16; 64],
@@ -734,33 +804,70 @@ pub fn read_original_disks(
     first_serial.fill(0);
     first_model.fill(0);
 
-    let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
-    else {
-        return 0;
-    };
-
     let mut disk_count = 0usize;
-    for handle in handles.iter() {
-        let Ok(disk_proto) = (unsafe {
-            boot::open_protocol::<EfiDiskInfoProtocol>(
-                boot::OpenProtocolParams {
-                    handle: *handle,
-                    agent: boot::image_handle(),
-                    controller: None,
-                },
-                boot::OpenProtocolAttributes::GetProtocol,
-            )
-        }) else {
-            continue;
-        };
 
-        let disk_info_ptr = &*disk_proto as *const EfiDiskInfoProtocol as *mut EfiDiskInfoProtocol;
-        if let Some((_is_nvme, serial, model)) = unsafe { query_disk_hardware(disk_info_ptr) } {
-            if disk_count == 0 {
-                first_serial.copy_from_slice(&serial);
-                first_model.copy_from_slice(&model);
+    // 1. Recherche via `EFI_DISK_INFO_PROTOCOL`
+    if let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
+    {
+        for handle in handles.iter() {
+            let Ok(disk_proto) = (unsafe {
+                boot::open_protocol::<EfiDiskInfoProtocol>(
+                    boot::OpenProtocolParams {
+                        handle: *handle,
+                        agent: boot::image_handle(),
+                        controller: None,
+                    },
+                    boot::OpenProtocolAttributes::GetProtocol,
+                )
+            }) else {
+                continue;
+            };
+
+            let disk_info_ptr =
+                &*disk_proto as *const EfiDiskInfoProtocol as *mut EfiDiskInfoProtocol;
+            if let Some((_is_nvme, serial, model)) = unsafe { query_disk_hardware(disk_info_ptr) } {
+                if disk_count == 0 {
+                    first_serial.copy_from_slice(&serial);
+                    first_model.copy_from_slice(&model);
+                }
+                disk_count += 1;
             }
-            disk_count += 1;
+        }
+    }
+
+    // 2. Fallback via `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL` (BIOS AMI Aptio V / NVMe sans DiskInfo)
+    if disk_count == 0 || utils::str_len_u16(first_serial) == 0 {
+        if let Ok(nvme_handles) =
+            boot::locate_handle_buffer(SearchType::ByProtocol(&NVME_PASS_THRU_PROTOCOL_GUID))
+        {
+            for handle in nvme_handles.iter() {
+                let Ok(nvme_proto) = (unsafe {
+                    boot::open_protocol::<EfiNvmExpressPassThruProtocol>(
+                        boot::OpenProtocolParams {
+                            handle: *handle,
+                            agent: boot::image_handle(),
+                            controller: None,
+                        },
+                        boot::OpenProtocolAttributes::GetProtocol,
+                    )
+                }) else {
+                    continue;
+                };
+                let nvme_ptr = &*nvme_proto as *const EfiNvmExpressPassThruProtocol
+                    as *mut EfiNvmExpressPassThruProtocol;
+                if let Some((serial, model)) = unsafe { query_nvme_pass_thru_controller(nvme_ptr) }
+                {
+                    if utils::str_len_u16(first_serial) == 0 {
+                        first_serial.copy_from_slice(&serial);
+                        first_model.copy_from_slice(&model);
+                    }
+                    if disk_count == 0 {
+                        disk_count = 1;
+                    }
+                } else if disk_count == 0 {
+                    disk_count = 1;
+                }
+            }
         }
     }
 
@@ -785,82 +892,83 @@ pub fn read_original_disks(
     0
 }
 
-/// Spoofe tous les disques physiques exposant `EFI_DISK_INFO_PROTOCOL` en mémoire RAM.
-/// Retourne le nombre de disques patchés avec succès.
+/// Spoofe tous les disques physiques exposant `EFI_DISK_INFO_PROTOCOL` et/ou
+/// `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL` en mémoire RAM.
+/// Retourne le nombre de disques/contrôleurs patchés avec succès.
 #[cfg(target_os = "uefi")]
 pub fn spoof_disks(config: &SpoofConfig) -> u32 {
-    let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
-    else {
-        return 0;
-    };
-
     let mut spoofed_count: u32 = 0;
 
-    for (idx, handle) in handles.iter().enumerate() {
-        let Ok(mut disk_proto) = (unsafe {
-            boot::open_protocol::<EfiDiskInfoProtocol>(
-                boot::OpenProtocolParams {
-                    handle: *handle,
-                    agent: boot::image_handle(),
-                    controller: None,
-                },
-                boot::OpenProtocolAttributes::GetProtocol,
-            )
-        }) else {
-            continue;
-        };
+    // 1. Hook `EFI_DISK_INFO_PROTOCOL` (s'il est présent sur la plateforme)
+    if let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
+    {
+        for (idx, handle) in handles.iter().enumerate() {
+            let Ok(mut disk_proto) = (unsafe {
+                boot::open_protocol::<EfiDiskInfoProtocol>(
+                    boot::OpenProtocolParams {
+                        handle: *handle,
+                        agent: boot::image_handle(),
+                        controller: None,
+                    },
+                    boot::OpenProtocolAttributes::GetProtocol,
+                )
+            }) else {
+                continue;
+            };
 
-        let disk_info_ptr = &mut *disk_proto as *mut EfiDiskInfoProtocol;
-        let Some((is_nvme, orig_serial, orig_model)) =
-            (unsafe { query_disk_hardware(disk_info_ptr) })
-        else {
-            continue;
-        };
+            let disk_info_ptr = &mut *disk_proto as *mut EfiDiskInfoProtocol;
+            let Some((is_nvme, orig_serial, orig_model)) =
+                (unsafe { query_disk_hardware(disk_info_ptr) })
+            else {
+                continue;
+            };
 
-        let Some(slot_idx) = (unsafe { find_or_alloc_slot(disk_info_ptr as usize) }) else {
-            continue;
-        };
+            let Some(slot_idx) = (unsafe { find_or_alloc_slot(disk_info_ptr as usize) }) else {
+                continue;
+            };
 
-        let cfg_disk_serial = config.disk_serial;
-        let cfg_disk_seed = config.disk_serial_seed;
-        let mut target_serial = [0u16; 64];
-        if idx == 0 && utils::str_len_u16(&cfg_disk_serial) > 0 {
-            target_serial.copy_from_slice(&cfg_disk_serial);
-        } else {
-            utils::generate_disk_serial_deterministic(
-                &mut target_serial,
-                &orig_serial,
-                cfg_disk_seed,
-                idx as u32,
-            );
-        }
-
-        unsafe {
-            let slots_ptr = core::ptr::addr_of_mut!(HOOKED_DISKS);
-            let slot = &mut (*slots_ptr)[slot_idx];
-            if !slot.active {
-                slot.active = true;
-                slot.is_nvme = is_nvme;
-                slot.protocol_ptr = disk_info_ptr as usize;
-                slot.orig_identify = Some((*disk_info_ptr).identify);
-                slot.orig_inquiry = Some((*disk_info_ptr).inquiry);
-                slot.orig_serial = orig_serial;
-                slot.orig_model = orig_model;
+            let cfg_disk_serial = config.disk_serial;
+            let cfg_disk_seed = config.disk_serial_seed;
+            let mut target_serial = [0u16; 64];
+            if idx == 0 && utils::str_len_u16(&cfg_disk_serial) > 0 {
+                target_serial.copy_from_slice(&cfg_disk_serial);
+            } else {
+                utils::generate_disk_serial_deterministic(
+                    &mut target_serial,
+                    &orig_serial,
+                    cfg_disk_seed,
+                    idx as u32,
+                );
             }
-            slot.spoof_serial = target_serial;
 
-            // Patche le cache interne éventuel dans la page du pilote DXE
-            patch_cached_driver_context(disk_info_ptr, is_nvme, &orig_serial, &target_serial);
+            unsafe {
+                let slots_ptr = core::ptr::addr_of_mut!(HOOKED_DISKS);
+                let slot = &mut (*slots_ptr)[slot_idx];
+                if !slot.active {
+                    slot.active = true;
+                    slot.is_nvme = is_nvme;
+                    slot.protocol_ptr = disk_info_ptr as usize;
+                    slot.orig_identify = Some((*disk_info_ptr).identify);
+                    slot.orig_inquiry = Some((*disk_info_ptr).inquiry);
+                    slot.orig_serial = orig_serial;
+                    slot.orig_model = orig_model;
+                }
+                slot.spoof_serial = target_serial;
 
-            // Installe les hooks sur la table de protocole en RAM
-            (*disk_info_ptr).identify = hooked_disk_identify;
-            (*disk_info_ptr).inquiry = hooked_disk_inquiry;
+                // Patche le cache interne éventuel dans la page du pilote DXE
+                patch_cached_driver_context(disk_info_ptr, is_nvme, &orig_serial, &target_serial);
+
+                // Installe les hooks sur la table de protocole en RAM
+                (*disk_info_ptr).identify = hooked_disk_identify;
+                (*disk_info_ptr).inquiry = hooked_disk_inquiry;
+            }
+
+            spoofed_count += 1;
         }
-
-        spoofed_count += 1;
     }
 
-    // Hook également tous les contrôleurs `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL`
+    // 2. Hook également tous les contrôleurs `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL`
+    //    (même lorsque `EFI_DISK_INFO_PROTOCOL` est absent !)
     if let Ok(nvme_handles) =
         boot::locate_handle_buffer(SearchType::ByProtocol(&NVME_PASS_THRU_PROTOCOL_GUID))
     {
@@ -919,6 +1027,9 @@ pub fn spoof_disks(config: &SpoofConfig) -> u32 {
                     }
                     slot.spoof_serial = target_serial;
                     (*nvme_ptr).pass_thru = hooked_nvme_pass_thru;
+                    if spoofed_count == 0 {
+                        spoofed_count += 1;
+                    }
                 }
             }
         }

@@ -6,10 +6,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/releases"><img src="https://img.shields.io/badge/version-0.2.0-blue.svg?style=for-the-badge&logo=git" alt="Version 0.2.0"></a>
+  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/releases"><img src="https://img.shields.io/badge/version-0.2.1-blue.svg?style=for-the-badge&logo=git" alt="Version 0.2.1"></a>
   <a href="https://rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange.svg?style=for-the-badge&logo=rust" alt="Rust 1.85+"></a>
   <a href="https://uefi.org"><img src="https://img.shields.io/badge/UEFI%20%2B%20WDM-x86__64-2ea44f.svg?style=for-the-badge&logo=windows" alt="UEFI + WDM x86_64"></a>
-  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/actions"><img src="https://img.shields.io/badge/tests-134%20passed-success.svg?style=for-the-badge&logo=checkmarx" alt="134 Tests Passed"></a>
+  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/actions"><img src="https://img.shields.io/badge/tests-141%20passed-success.svg?style=for-the-badge&logo=checkmarx" alt="141 Tests Passed"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-informational.svg?style=for-the-badge" alt="License MIT"></a>
 </p>
 
@@ -49,7 +49,7 @@ When your PC turns on, `smbios-spoofer.efi` runs at `#1` in the UEFI `BootOrder`
 ---
 
 ### 2. One-Click Automated Windows Installer (`.\install.ps1`)
-No paid EasyUEFI software or external 10 GB Windows Driver Kit (WDK) required. Running `install.bat` (or `.\install.ps1` as Administrator) runs all **132 unit & integration tests**, compiles both `smbios-spoofer.efi` (`60 KB`) and `smbios-disk-filter.sys` (`8.5 KB`), mounts the EFI System Partition (`mountvol /S`), deploys the binaries, and registers the UEFI boot entry at `#1` in `{fwbootmgr}` via `bcdedit`:
+No paid EasyUEFI software or external 10 GB Windows Driver Kit (WDK) required. Running `install.bat` (or `.\install.ps1` as Administrator) runs all **141 unit & integration tests**, compiles both `smbios-spoofer.efi` (`61.5 KB`) and `smbios-disk-filter.sys` (`16.5 KB`), mounts the EFI System Partition (`mountvol /S`), deploys the binaries, and registers the UEFI boot entry at `#1` in `{fwbootmgr}` via `bcdedit`:
 
 <p align="center">
   <img src="images/installer-flow.png" alt="1-Click Automated Installer Flow" width="920">
@@ -106,7 +106,7 @@ Because once `winload.efi` calls `ExitBootServices()`, UEFI protocols cease to e
 | **Windows Chainloading** | ❌ Relies on BIOS BootOrder fallback | **✅ Native `bootmgfw.efi` launch with `DevicePath`** |
 | **AMI Aptio Display Bug** | ❌ Text colors ignored (monochrome/gray) | **✅ GOP Framebuffer GUI (RGBx & BGRx auto-detect)** |
 | **Persistence Engine** | ⚠️ Single volume only | **✅ Multi-volume ESP scan (`\EFI\SmbiosSpoofer\uuid.dat` v9)** |
-| **Unit Test Suite & CI** | ❌ None | **✅ 134 Host & Integration Tests + GitHub Actions CI** |
+| **Unit Test Suite & CI** | ❌ None | **✅ 141 Host & Integration Tests + GitHub Actions CI** |
 
 ---
 
@@ -197,7 +197,7 @@ After logging back into Windows, verify all SMBIOS, RAM, and Disk identifiers:
 The included [`install.ps1`](install.ps1) script provides an end-to-end management toolkit:
 
 ```powershell
-Syntax: .\install.ps1 [-Mode <install|status|build-only|install-only|install-driver|uninstall-driver|reset-profile|backup-profile|restore-profile|uninstall>]
+Syntax: .\install.ps1 [-Mode <install|status|audit|build-only|install-only|install-driver|uninstall-driver|reset-profile|backup-profile|restore-profile|uninstall>]
                       [-Headless] [-SpoofMac] [-SkipTests] [-UsbDrive <DriveLetter>]
 ```
 
@@ -205,7 +205,8 @@ Syntax: .\install.ps1 [-Mode <install|status|build-only|install-only|install-dri
 | :--- | :--- |
 | `-Mode install` *(default)* | Full end-to-end flow: compiles `.efi` + `.sys`, mounts ESP, deploys binaries, and registers `{fwbootmgr}` entry. |
 | `-Mode status` | Inspects current Windows WMI/CIM SMBIOS + Disk identifiers, ESP `v9` profile, and `SmbiosDiskFilter` driver state. |
-| `-Mode build-only` | Executes all 132 tests and compiles `smbios-spoofer.efi` (`60 KB`) + `smbios-disk-filter.sys` (`8.5 KB`). |
+| `-Mode audit` | Runs a live Win32 `DeviceIoControl` + WMI + Registry integrity audit (`PhysicalDrive0` IOCTLs `0/2/3/56`, zero factory leak check, cross-vector consistency). |
+| `-Mode build-only` | Executes all 141 tests and compiles `smbios-spoofer.efi` (`61.5 KB`) + `smbios-disk-filter.sys` (`16.5 KB`). |
 | `-Mode install-only` | Deploys already-built `.efi` and `.sys` binaries to the ESP and `System32\drivers`. |
 | `-Mode install-driver` | Enables `testsigning`, self-signs `smbios-disk-filter.sys`, and registers/starts the `SmbiosDiskFilter` kernel service. |
 | `-Mode uninstall-driver`| Stops and removes the `SmbiosDiskFilter` Windows kernel service and deletes `smbios-disk-filter.sys`. |

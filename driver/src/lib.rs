@@ -334,6 +334,7 @@ unsafe extern "system" {
     ) -> NTSTATUS;
 
     fn IofCallDriver(DeviceObject: *mut DEVICE_OBJECT, Irp: *mut IRP) -> NTSTATUS;
+    fn IofCompleteRequest(Irp: *mut IRP, PriorityBoost: i8);
     fn PoCallDriver(DeviceObject: *mut DEVICE_OBJECT, Irp: *mut IRP) -> NTSTATUS;
     fn PoStartNextPowerIrp(Irp: *mut IRP);
     fn ObfDereferenceObject(Object: *mut c_void);
@@ -608,13 +609,112 @@ unsafe fn load_spoof_config_from_uefi_or_esp() {
     }
 }
 
+/// Reads `\Registry\Machine\SYSTEM\CurrentControlSet\Services\SmbiosDiskFilter\OrigDiskSerial`
+/// if present (persisted across hot-reloads of the driver during the same boot session).
+unsafe fn load_persisted_orig_serial() {
+    const KEY_ASCII: &[u8] =
+        b"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SmbiosDiskFilter";
+    const VAL_ASCII: &[u8] = b"OrigDiskSerial";
+
+    let mut key_u16 = [0u16; 72];
+    for (i, &b) in KEY_ASCII.iter().enumerate() {
+        key_u16[i] = b as u16;
+    }
+    let mut val_u16 = [0u16; 16];
+    for (i, &b) in VAL_ASCII.iter().enumerate() {
+        val_u16[i] = b as u16;
+    }
+
+    let key_ustr = UNICODE_STRING {
+        Length: (KEY_ASCII.len() * 2) as u16,
+        MaximumLength: ((KEY_ASCII.len() + 1) * 2) as u16,
+        _pad: 0,
+        Buffer: key_u16.as_ptr(),
+    };
+    let val_ustr = UNICODE_STRING {
+        Length: (VAL_ASCII.len() * 2) as u16,
+        MaximumLength: ((VAL_ASCII.len() + 1) * 2) as u16,
+        _pad: 0,
+        Buffer: val_u16.as_ptr(),
+    };
+    let obj_attr = OBJECT_ATTRIBUTES {
+        Length: core::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        _pad0: 0,
+        RootDirectory: ptr::null_mut(),
+        ObjectName: &key_ustr,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+        _pad1: 0,
+        SecurityDescriptor: ptr::null_mut(),
+        SecurityQualityOfService: ptr::null_mut(),
+    };
+
+    let mut key_handle: *mut c_void = ptr::null_mut();
+    let status = unsafe { ZwOpenKey(&mut key_handle, KEY_QUERY_VALUE, &obj_attr) };
+    if status < 0 || key_handle.is_null() {
+        return;
+    }
+
+    let mut info_buf = [0u8; 128];
+    let mut res_len: u32 = 0;
+    let q_status = unsafe {
+        ZwQueryValueKey(
+            key_handle,
+            &val_ustr,
+            KEY_VALUE_PARTIAL_INFORMATION_TYPE,
+            info_buf.as_mut_ptr() as *mut c_void,
+            info_buf.len() as u32,
+            &mut res_len,
+        )
+    };
+    unsafe {
+        ZwClose(key_handle);
+    }
+
+    if q_status >= 0 && res_len >= 16 {
+        let data_len =
+            u32::from_le_bytes([info_buf[8], info_buf[9], info_buf[10], info_buf[11]]) as usize;
+        if data_len >= 12 && 12 + data_len <= info_buf.len() {
+            let mut orig_20 = [b' '; 20];
+            let mut non_space = 0usize;
+            let char_count = core::cmp::min(data_len / 2, 20);
+            for k in 0..char_count {
+                let ch = u16::from_le_bytes([info_buf[12 + k * 2], info_buf[12 + k * 2 + 1]]);
+                if ch == 0 {
+                    break;
+                }
+                if (0x20..=0x7E).contains(&ch) {
+                    orig_20[k] = ch as u8;
+                    if ch as u8 != b' ' {
+                        non_space += 1;
+                    }
+                }
+            }
+            let spoof = unsafe { SPOOFED_DISK_SERIAL };
+            if non_space >= 6 && orig_20[..12] != spoof[..12] {
+                let mut norm_spoof = spoof;
+                win_disk_patch::normalize_spoof_serial_len(&mut norm_spoof, non_space);
+                unsafe {
+                    ORIG_DISK_SERIAL = orig_20;
+                    SPOOFED_DISK_SERIAL = norm_spoof;
+                }
+                HAS_ORIG_SERIAL.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// Scans `\Registry\Machine\HARDWARE\DEVICEMAP\Scsi\Scsi Port P\Scsi Bus B\Target Id T\Logical Unit Id 0`
 /// at `DriverEntry` (`PASSIVE_LEVEL`):
 /// 1. Reads the existing `SerialNumber` value (`REG_SZ`) to capture `ORIG_DISK_SERIAL` (so substring
-///    patching works on any NVMe/SATA SSD model automatically).
-/// 2. Overwrites `SerialNumber` in `DEVICEMAP\Scsi` with `SPOOFED_DISK_SERIAL` (preserving `_00000001.` if present).
+///    patching works on any NVMe/SATA SSD model automatically, even across hot-reloads).
+/// 2. Normalizes `SPOOFED_DISK_SERIAL` length to match `ORIG_DISK_SERIAL` non-space length.
+/// 3. Overwrites `SerialNumber` in `DEVICEMAP\Scsi` with `SPOOFED_DISK_SERIAL` (preserving `_00000001.` if present).
 unsafe fn sync_devicemap_scsi_registry() {
-    // Template (92 chars):
+    unsafe {
+        load_persisted_orig_serial();
+    }
+
+    // Template (94 chars):
     // `\Registry\Machine\HARDWARE\DEVICEMAP\Scsi\Scsi Port 0\Scsi Bus 0\Target Id 0\Logical Unit Id 0`
     //  0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123
     //                                                      ^52        ^63         ^75
@@ -639,11 +739,11 @@ unsafe fn sync_devicemap_scsi_registry() {
     // Buffer for `KEY_VALUE_PARTIAL_INFORMATION` (12-byte header: TitleIndex u32, Type u32, DataLength u32, Data[...])
     let mut info_buf = [0u8; 256];
 
-    for port in b'0'..=b'3' {
+    for port in b'0'..=b'7' {
         key_utf16[52] = port as u16;
         for bus in b'0'..=b'5' {
             key_utf16[63] = bus as u16;
-            for target in b'0'..=b'1' {
+            for target in b'0'..=b'3' {
                 key_utf16[75] = target as u16;
 
                 let key_ustr = UNICODE_STRING {
@@ -707,20 +807,38 @@ unsafe fn sync_devicemap_scsi_registry() {
                         }
 
                         if actual_chars >= 6 {
-                            let spoof = unsafe { SPOOFED_DISK_SERIAL };
-                            // Capture `ORIG_DISK_SERIAL` if it differs from `SPOOFED_DISK_SERIAL`
+                            let spoof_check = unsafe { SPOOFED_DISK_SERIAL };
+                            // Capture `ORIG_DISK_SERIAL` if it is not already our spoofed prefix
                             if !HAS_ORIG_SERIAL.load(Ordering::Relaxed) {
                                 let mut orig_20 = [b' '; 20];
                                 let copy_n = core::cmp::min(actual_chars, 20);
                                 orig_20[..copy_n].copy_from_slice(&ascii_tmp[..copy_n]);
-                                if orig_20 != spoof {
+                                if orig_20[..12] != spoof_check[..12] {
+                                    let mut non_space = 0usize;
+                                    for &b in orig_20.iter() {
+                                        if b != b' ' && b != 0 {
+                                            non_space += 1;
+                                        }
+                                    }
+                                    let mut norm_spoof = spoof_check;
+                                    win_disk_patch::normalize_spoof_serial_len(
+                                        &mut norm_spoof,
+                                        non_space,
+                                    );
                                     unsafe {
                                         ORIG_DISK_SERIAL = orig_20;
+                                        SPOOFED_DISK_SERIAL = norm_spoof;
+                                        write_registry_sz_ascii(
+                                            b"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\SmbiosDiskFilter",
+                                            b"OrigDiskSerial",
+                                            &orig_20,
+                                        );
                                     }
                                     HAS_ORIG_SERIAL.store(true, Ordering::Release);
                                 }
                             }
 
+                            let spoof = unsafe { SPOOFED_DISK_SERIAL };
                             // Patch `ascii_tmp[..actual_chars]` in-place (preserving `_00000001.` suffix)
                             win_disk_patch::patch_ascii_serial_slice(
                                 &mut ascii_tmp[..actual_chars],
@@ -914,6 +1032,13 @@ unsafe extern "system" fn on_ioctl_complete(
                 let seed = SPOOFED_DISK_SEED.load(Ordering::Relaxed);
                 let has_orig = HAS_ORIG_SERIAL.load(Ordering::Acquire);
                 let orig = ORIG_DISK_SERIAL;
+                let mut legacy_zero = serial;
+                for slot in legacy_zero.iter_mut().rev() {
+                    if *slot != b' ' {
+                        *slot = b'0';
+                        break;
+                    }
+                }
 
                 // 1. Patch `SystemBuffer` (`METHOD_BUFFERED`)
                 let sys_buf = (*irp).SystemBuffer as *mut u8;
@@ -923,6 +1048,13 @@ unsafe extern "system" fn on_ioctl_complete(
                     if has_orig {
                         let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
                             slice, &orig, &serial,
+                        );
+                    }
+                    if legacy_zero != serial {
+                        let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
+                            slice,
+                            &legacy_zero,
+                            &serial,
                         );
                     }
                 }
@@ -945,6 +1077,13 @@ unsafe extern "system" fn on_ioctl_complete(
                             mdl_slice, &orig, &serial,
                         );
                     }
+                    if legacy_zero != serial {
+                        let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
+                            mdl_slice,
+                            &legacy_zero,
+                            &serial,
+                        );
+                    }
                 }
             }
         }
@@ -963,6 +1102,7 @@ unsafe extern "system" fn dispatch_device_control(
         if ext.is_null() || (*ext).lower_device.is_null() {
             (*irp).IoStatus.Status = STATUS_UNSUCCESSFUL;
             (*irp).IoStatus.Information = 0;
+            IofCompleteRequest(irp, 0);
             return STATUS_UNSUCCESSFUL;
         }
         let lower_device = (*ext).lower_device;
@@ -1006,6 +1146,9 @@ unsafe extern "system" fn dispatch_power(
         PoStartNextPowerIrp(irp);
         let ext = (*device_object).DeviceExtension as *const FilterExtension;
         if ext.is_null() || (*ext).lower_device.is_null() {
+            (*irp).IoStatus.Status = STATUS_UNSUCCESSFUL;
+            (*irp).IoStatus.Information = 0;
+            IofCompleteRequest(irp, 0);
             return STATUS_UNSUCCESSFUL;
         }
         io_skip_current_irp_stack_location(irp);
@@ -1020,6 +1163,9 @@ unsafe extern "system" fn dispatch_passthrough(
     unsafe {
         let ext = (*device_object).DeviceExtension as *const FilterExtension;
         if ext.is_null() || (*ext).lower_device.is_null() {
+            (*irp).IoStatus.Status = STATUS_UNSUCCESSFUL;
+            (*irp).IoStatus.Information = 0;
+            IofCompleteRequest(irp, 0);
             return STATUS_UNSUCCESSFUL;
         }
         io_skip_current_irp_stack_location(irp);

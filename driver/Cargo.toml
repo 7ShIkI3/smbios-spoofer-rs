@@ -1,6 +1,6 @@
 [package]
 name = "smbios-disk-filter"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Windows Kernel WDM Storage Filter Driver (Ring 0) for NVMe/SATA/SCSI Disk Serial Spoofing"
 autobins = false

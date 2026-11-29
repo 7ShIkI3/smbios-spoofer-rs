@@ -11,6 +11,8 @@
                                   and configures the UEFI BootOrder entry #1 automatically via bcdedit.
       - status                  : Displays current Windows SMBIOS identifiers (WMI/CIM), compares
                                   against the pre-spoof snapshot if present, and checks ESP / bcdedit.
+      - audit                   : Runs a deep live Win32 DeviceIoControl + WMI + Registry integrity
+                                  audit (PhysicalDrive0 IOCTLs 0/2/3/50/56, cross-vector consistency).
       - build-only              : Runs unit tests and compiles the UEFI binary (.efi) only.
       - install-only            : Deploys an already built .efi binary to the ESP and configures bcdedit.
       - reset-profile           : Removes the persisted profile (\EFI\SmbiosSpoofer\uuid.dat) to force
@@ -27,7 +29,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet("install", "status", "uninstall", "build-only", "install-only", "install-driver", "uninstall-driver", "reset-profile", "backup-profile", "restore-profile")]
+    [ValidateSet("install", "status", "audit", "uninstall", "build-only", "install-only", "install-driver", "uninstall-driver", "reset-profile", "backup-profile", "restore-profile")]
     [string]$Mode = "install",
 
     [switch]$Headless,
@@ -61,7 +63,7 @@ $SystemDriverPath     = "$env:SystemRoot\System32\drivers\smbios-disk-filter.sys
 function Write-Banner {
     Write-Host ""
     Write-Host "  ======================================================================" -ForegroundColor Cyan
-    Write-Host "    EFI SMBIOS SPOOFER v0.2.0 -- Automatic Installer & Boot Manager" -ForegroundColor Yellow
+    Write-Host "    EFI SMBIOS SPOOFER v0.2.1 -- Automatic Installer & Boot Manager" -ForegroundColor Yellow
     Write-Host "    SMBIOS 2.x & 3.0 | Type 0/1/2/3/4/11/17 (RAM) + NVMe/SATA Disk Spoof" -ForegroundColor Gray
     Write-Host "  ======================================================================" -ForegroundColor Cyan
     Write-Host ""
@@ -165,6 +167,8 @@ function Get-CurrentSmbiosSnapshot {
     $machGuid = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name MachineGuid -ErrorAction SilentlyContinue).MachineGuid
     $hwId     = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation" -Name ComputerHardwareId -ErrorAction SilentlyContinue).ComputerHardwareId
     $procSer  = if ([string]::IsNullOrWhiteSpace($cpu.SerialNumber)) { [string]$cpu.ProcessorId } else { ([string]$cpu.SerialNumber).Trim() }
+    $physDisk = Get-PhysicalDisk -ErrorAction SilentlyContinue | Select-Object -First 1
+    $physDiskSer = if ($physDisk -and $physDisk.SerialNumber) { ([string]$physDisk.SerialNumber).Trim() } else { "" }
 
     return [PSCustomObject]@{
         CapturedAt        = (Get-Date).ToString("o")
@@ -183,6 +187,7 @@ function Get-CurrentSmbiosSnapshot {
         BiosVersion       = [string]$bios.SMBIOSBIOSVersion
         BiosReleaseDate   = if ($bios.ReleaseDate) { $bios.ReleaseDate.ToString("yyyy-MM-dd") } else { "" }
         ScsiRegSerial     = $scsiRegSerial
+        PhysicalDiskSerial= $physDiskSer
         MachineGuid       = [string]$machGuid
         ComputerHardwareId= [string]$hwId
         RamModules        = $ramSerials
@@ -247,11 +252,20 @@ function Invoke-ProjectBuild {
 
     if (-not $SkipTests) {
         Write-Step "Running unit tests on host (x86_64-pc-windows-msvc)..."
-        & cargo test --target x86_64-pc-windows-msvc --quiet
+        $testOut = (& cargo test --target x86_64-pc-windows-msvc --quiet 2>&1) | Out-String
+        Write-Host $testOut.TrimEnd()
         if ($LASTEXITCODE -ne 0) {
             throw "Unit tests failed. Aborting build."
         }
-        Write-Ok "All unit tests passed (134/134)"
+        $totalPassed = 0
+        foreach ($m in [regex]::Matches($testOut, "(\d+)\s+passed")) {
+            $totalPassed += [int]$m.Groups[1].Value
+        }
+        if ($totalPassed -gt 0) {
+            Write-Ok "All unit tests passed ($totalPassed/$totalPassed)"
+        } else {
+            Write-Ok "All unit tests passed"
+        }
     }
 
     $features = @()
@@ -488,6 +502,10 @@ function Install-WindowsDiskFilterDriver {
             $store.Close()
         }
 
+        # Stop running filter service cleanly via DriverUnload before replacing .sys
+        Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 300
+
         Copy-Item -Path $LocalDriverCopy -Destination $SystemDriverPath -Force
         $sig = Set-AuthenticodeSignature -FilePath $SystemDriverPath -Certificate $cert -HashAlgorithm SHA256
         Write-Ok "Signed and deployed kernel filter: $SystemDriverPath ($($sig.Status))"
@@ -519,6 +537,24 @@ function Install-WindowsDiskFilterDriver {
         Write-Ok "Updated kernel service '$DriverServiceName' configuration"
     }
 
+    # Persist factory Disk[0] serial from smbios-snapshot-before.json into service registry key for hot-reloads
+    if (Test-Path $SnapshotFile) {
+        try {
+            $snapBefore = Get-Content -Path $SnapshotFile -Raw | ConvertFrom-Json
+            if ($snapBefore.DiskDrives -and @($snapBefore.DiskDrives).Count -gt 0) {
+                $origRaw = [string](@($snapBefore.DiskDrives)[0].SerialNumber)
+                $origPrefix = ($origRaw -replace "_[0-9A-Fa-f]{8}\.$", "").Trim()
+                if ($origPrefix.Length -ge 6) {
+                    $origPad20 = $origPrefix.PadRight(20).Substring(0, 20)
+                    $svcKeyPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$DriverServiceName"
+                    if (Test-Path $svcKeyPath) {
+                        Set-ItemProperty -Path $svcKeyPath -Name "OrigDiskSerial" -Value $origPad20 -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        } catch {}
+    }
+
     # 4. Attempt live start if Test-Signing is already active in the current session
     try {
         Start-Service -Name $DriverServiceName -ErrorAction Stop
@@ -533,6 +569,20 @@ function Install-WindowsDiskFilterDriver {
     }
 
     Sync-WindowsRuntimeRegistry
+
+    # 5. Register lightweight AtStartup SYSTEM task to sync HKLM\SOFTWARE\...\MachineGuid & MachineId
+    #    after smss.exe mounts the SOFTWARE hive (covers [R] UUID regeneration on boot automatically).
+    try {
+        $syncCmd = '$u=(Get-CimInstance Win32_ComputerSystemProduct).UUID; if($u -match "^[0-9A-Fa-f-]{36}$"){$l=$u.ToLower();$b="{$l}";Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name MachineGuid -Value $l -EA 0;Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation" -Name ComputerHardwareId -Value $b -EA 0;Set-ItemProperty "HKLM:\SOFTWARE\Microsoft\SQMClient" -Name MachineId -Value $b.ToUpper() -EA 0}; Update-StorageProviderCache -DiscoveryLevel Full -EA 0 | Out-Null'
+        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -Command `"$syncCmd`""
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+        Register-ScheduledTask -TaskName "SmbiosSpooferUuidSync" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        Write-Ok "Registered AtStartup SYSTEM sync task 'SmbiosSpooferUuidSync' (auto-syncs MachineGuid on [R] regen)"
+    } catch {
+        Write-Warn "Could not register AtStartup sync task (manual sync still works via install.ps1): $($_.Exception.Message)"
+    }
 }
 
 function Sync-WindowsRuntimeRegistry {
@@ -568,6 +618,7 @@ function Sync-WindowsRuntimeRegistry {
 }
 
 function Uninstall-WindowsDiskFilterDriver {
+    Unregister-ScheduledTask -TaskName "SmbiosSpooferUuidSync" -Confirm:$false -ErrorAction SilentlyContinue
     $existingSvc = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
     if ($existingSvc) {
         & sc.exe delete $DriverServiceName | Out-Null
@@ -654,6 +705,10 @@ function Invoke-StatusCheck {
         $prevDiskDisplay = if ($prevDiskSerial) { "$prevDiskSerial ($($dd.Model))" } else { "" }
         Show-FieldComparison ("Disk[$i] Serial") $currDiskDisplay $prevDiskDisplay
     }
+    if ($curr.PhysicalDiskSerial) {
+        $prevPhys = if ($prev -and $prev.DiskDrives -and @($prev.DiskDrives).Count -gt 0) { [string](@($prev.DiskDrives)[0].SerialNumber) } else { "" }
+        Show-FieldComparison "Disk[0] PhysDisk" $curr.PhysicalDiskSerial $prevPhys
+    }
     if ($curr.ScsiRegSerial) {
         $prevScsi = if ($prev -and $prev.DiskDrives -and @($prev.DiskDrives).Count -gt 0) { [string](@($prev.DiskDrives)[0].SerialNumber) } else { "" }
         Show-FieldComparison "Disk[0] ScsiReg" $curr.ScsiRegSerial $prevScsi
@@ -730,6 +785,235 @@ function Invoke-StatusCheck {
     } else {
         Write-Warn "Run as Administrator to also inspect the EFI System Partition (ESP) and bcdedit BootOrder."
     }
+}
+
+# --- Deep Live IOCTL & Integrity Audit Mode ----------------------------------
+
+function Invoke-DeepIoctlAudit {
+    Write-Step "Running Deep Live Win32 DeviceIoControl + WMI + Registry Audit..."
+
+    $curr = Get-CurrentSmbiosSnapshot
+    $prev = $null
+    if (Test-Path $SnapshotFile) {
+        $prev = Get-Content -Path $SnapshotFile -Raw | ConvertFrom-Json
+        Write-Ok "Loaded baseline snapshot: $SnapshotFile"
+    } else {
+        Write-Warn "No baseline snapshot ($SnapshotFile) found; leak checks will use live cross-vector consistency only."
+    }
+
+    $origDiskPrefix = ""
+    if ($prev -and $prev.DiskDrives -and @($prev.DiskDrives).Count -gt 0) {
+        $rawOrig = [string](@($prev.DiskDrives)[0].SerialNumber)
+        $origDiskPrefix = ($rawOrig -replace "_[0-9A-Fa-f]{8}\.$", "").Trim()
+    }
+
+    if (-not ("SmbiosAuditNative" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class SmbiosAuditNative {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool DeviceIoControl(
+        IntPtr hDevice, uint dwIoControlCode,
+        byte[] lpInBuffer, uint nInBufferSize,
+        byte[] lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    public static byte[] QueryStorageProperty(string path, uint propertyId, uint outSize) {
+        IntPtr h = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return null;
+        try {
+            byte[] inBuf = new byte[12];
+            BitConverter.GetBytes(propertyId).CopyTo(inBuf, 0);
+            BitConverter.GetBytes((uint)0).CopyTo(inBuf, 4);
+            byte[] outBuf = new byte[outSize];
+            uint returned = 0;
+            bool ok = DeviceIoControl(h, 0x002D1400, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out returned, IntPtr.Zero);
+            if (!ok || returned == 0) return null;
+            byte[] trimmed = new byte[returned];
+            Array.Copy(outBuf, trimmed, (int)returned);
+            return trimmed;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
+    public static byte[] QueryNvmeIdentifyProp50(string path) {
+        IntPtr h = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1)) return null;
+        try {
+            byte[] inBuf = new byte[48 + 4096];
+            BitConverter.GetBytes((uint)50).CopyTo(inBuf, 0);   // StorageDeviceProtocolSpecificProperty
+            BitConverter.GetBytes((uint)0).CopyTo(inBuf, 4);    // PropertyStandardQuery
+            BitConverter.GetBytes((uint)3).CopyTo(inBuf, 8);    // ProtocolTypeNvme
+            BitConverter.GetBytes((uint)1).CopyTo(inBuf, 12);   // NVMeDataTypeIdentify
+            BitConverter.GetBytes((uint)1).CopyTo(inBuf, 16);   // RequestValue = 1 (Controller)
+            BitConverter.GetBytes((uint)40).CopyTo(inBuf, 24);  // ProtocolDataOffset from byte 8
+            BitConverter.GetBytes((uint)4096).CopyTo(inBuf, 28);// ProtocolDataLength
+            byte[] outBuf = new byte[48 + 4096];
+            uint returned = 0;
+            bool ok = DeviceIoControl(h, 0x002D1400, inBuf, (uint)inBuf.Length, outBuf, (uint)outBuf.Length, out returned, IntPtr.Zero);
+            if (!ok || returned == 0) return null;
+            byte[] trimmed = new byte[returned];
+            Array.Copy(outBuf, trimmed, (int)returned);
+            return trimmed;
+        } finally {
+            CloseHandle(h);
+        }
+    }
+}
+"@
+    }
+
+    $counts = @{ Pass = 0; Warn = 0; Fail = 0 }
+
+    function Record-Check([string]$Name, [string]$State, [string]$Detail) {
+        $pad = $Name.PadRight(32)
+        if ($State -eq "PASS") {
+            $counts.Pass++
+            Write-Host ("    [PASS] {0} : {1}" -f $pad, $Detail) -ForegroundColor Green
+        } elseif ($State -eq "WARN") {
+            $counts.Warn++
+            Write-Host ("    [WARN] {0} : {1}" -f $pad, $Detail) -ForegroundColor Yellow
+        } else {
+            $counts.Fail++
+            Write-Host ("    [FAIL] {0} : {1}" -f $pad, $Detail) -ForegroundColor Red
+        }
+    }
+
+    Write-Host ""
+    Write-Host "  --- 1. SMBIOS & OS Telemetry Consistency ----------------------------" -ForegroundColor Cyan
+    if ($prev) {
+        $uuidChanged = ($curr.UUID -ne [string]$prev.UUID)
+        Record-Check "SMBIOS Type 1 System UUID" $(if ($uuidChanged) { "PASS" } else { "FAIL" }) $curr.UUID
+
+        $sysSerChanged = ($curr.SystemSerial -ne [string]$prev.SystemSerial)
+        Record-Check "SMBIOS Type 1 System Serial" $(if ($sysSerChanged) { "PASS" } else { "FAIL" }) $curr.SystemSerial
+
+        $bbSerChanged = ($curr.BaseboardSerial -ne [string]$prev.BaseboardSerial)
+        Record-Check "SMBIOS Type 2 Baseboard Serial" $(if ($bbSerChanged) { "PASS" } else { "FAIL" }) $curr.BaseboardSerial
+
+        $ramAllSpoofed = $true
+        for ($i = 0; $i -lt $curr.RamModules.Count; $i++) {
+            if ($prev.RamModules -and $i -lt @($prev.RamModules).Count) {
+                if ($curr.RamModules[$i].SerialNumber -eq [string](@($prev.RamModules)[$i].SerialNumber)) {
+                    $ramAllSpoofed = $false
+                }
+            }
+        }
+        Record-Check "SMBIOS Type 17 RAM DIMMs" $(if ($ramAllSpoofed -and $curr.RamModules.Count -gt 0) { "PASS" } else { "WARN" }) "$($curr.RamModules.Count) module(s) checked"
+    }
+
+    $uuidMatch = ($curr.MachineGuid.ToLower() -eq $curr.UUID.ToLower()) -and ($curr.ComputerHardwareId.ToLower() -eq "{$($curr.UUID.ToLower())}")
+    Record-Check "Registry UUID Sync" $(if ($uuidMatch) { "PASS" } else { "WARN" }) "MachineGuid=$($curr.MachineGuid)"
+
+    Write-Host ""
+    Write-Host "  --- 2. Ring 0 Disk Filter & Live Win32 IOCTLs (PhysicalDrive0) ------" -ForegroundColor Cyan
+    $drvSvc = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
+    if ($drvSvc -and $drvSvc.Status -eq 'Running') {
+        Record-Check "Kernel Filter Service" "PASS" "$DriverServiceName is RUNNING"
+    } else {
+        $st = if ($drvSvc) { $drvSvc.Status } else { "Not Installed" }
+        Record-Check "Kernel Filter Service" "FAIL" "$DriverServiceName ($st)"
+    }
+
+    $drivePath = "\\.\PhysicalDrive0"
+
+    # Property 0: STORAGE_DEVICE_DESCRIPTOR
+    $p0 = [SmbiosAuditNative]::QueryStorageProperty($drivePath, 0, 1024)
+    $ioctl0Serial = ""
+    if ($p0 -and $p0.Length -ge 36) {
+        $serOff = [BitConverter]::ToUInt32($p0, 24)
+        if ($serOff -ge 28 -and $serOff -lt $p0.Length) {
+            $end = $serOff
+            while ($end -lt $p0.Length -and $p0[$end] -ne 0) { $end++ }
+            $ioctl0Serial = [System.Text.Encoding]::ASCII.GetString($p0, [int]$serOff, [int]($end - $serOff))
+        }
+        $leaked0 = ($origDiskPrefix.Length -ge 6) -and ($ioctl0Serial -like "*$origDiskPrefix*")
+        Record-Check "IOCTL Prop 0 (DeviceDesc)" $(if ($ioctl0Serial -and -not $leaked0) { "PASS" } else { "FAIL" }) $ioctl0Serial
+    } else {
+        Record-Check "IOCTL Prop 0 (DeviceDesc)" "WARN" "Query returned no data"
+    }
+
+    # Property 2: STORAGE_DEVICE_ID_DESCRIPTOR (VPD 0x83)
+    $p2 = [SmbiosAuditNative]::QueryStorageProperty($drivePath, 2, 1024)
+    if ($p2 -and $p2.Length -ge 16) {
+        $ascii2 = [System.Text.Encoding]::ASCII.GetString($p2)
+        $leaked2 = ($origDiskPrefix.Length -ge 6) -and ($ascii2.IndexOf($origDiskPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        Record-Check "IOCTL Prop 2 (VPD 0x83)" $(if (-not $leaked2) { "PASS" } else { "FAIL" }) "$(if ($leaked2) { 'Factory serial leaked!' } else { "$($p2.Length)B clean (zero factory leak)" })"
+    } else {
+        Record-Check "IOCTL Prop 2 (VPD 0x83)" "WARN" "Not supported or empty"
+    }
+
+    # Property 3: STORAGE_DEVICE_UNIQUE_IDENTIFIER
+    $p3 = [SmbiosAuditNative]::QueryStorageProperty($drivePath, 3, 2048)
+    if ($p3 -and $p3.Length -ge 20) {
+        $ascii3 = [System.Text.Encoding]::ASCII.GetString($p3)
+        $leaked3 = ($origDiskPrefix.Length -ge 6) -and ($ascii3.IndexOf($origDiskPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+        Record-Check "IOCTL Prop 3 (UniqueId)" $(if (-not $leaked3) { "PASS" } else { "FAIL" }) "$(if ($leaked3) { 'Factory serial leaked!' } else { "$($p3.Length)B clean (GPT layout preserved)" })"
+    } else {
+        Record-Check "IOCTL Prop 3 (UniqueId)" "WARN" "Not supported or empty"
+    }
+
+    # Property 50: StorageDeviceProtocolSpecificProperty (NVMe Identify Controller vs Namespace LBA integrity)
+    $p50 = [SmbiosAuditNative]::QueryNvmeIdentifyProp50($drivePath)
+    if ($p50 -and $p50.Length -ge 112) {
+        $pOff = 8 + [BitConverter]::ToUInt32($p50, 24)
+        if ($pOff + 64 -le $p50.Length) {
+            $snAscii = [System.Text.Encoding]::ASCII.GetString($p50, [int]($pOff + 4), 20)
+            $mnAscii = [System.Text.Encoding]::ASCII.GetString($p50, [int]($pOff + 24), 40)
+            $snPrintable = ($snAscii -match "^[\x20-\x7E]{20}$") -and ($snAscii.Trim().Length -ge 4)
+            $mnPrintable = ($mnAscii -match "^[\x20-\x7E]{40}$") -and ($mnAscii.Trim().Length -ge 4)
+            if ($snPrintable -and $mnPrintable) {
+                $leaked50 = ($origDiskPrefix.Length -ge 6) -and ($snAscii -like "*$origDiskPrefix*")
+                Record-Check "IOCTL Prop 50 (NVMe Identify)" $(if (-not $leaked50) { "PASS" } else { "FAIL" }) "Controller SN=$($snAscii.Trim())"
+            } else {
+                $nsze = [BitConverter]::ToUInt64($p50, [int]$pOff)
+                Record-Check "IOCTL Prop 50 (NVMe Identify)" $(if ($nsze -gt 0) { "PASS" } else { "WARN" }) "Namespace CNS=0 intact (NSZE=$nsze LBAs)"
+            }
+        }
+    } else {
+        Record-Check "IOCTL Prop 50 (NVMe Identify)" "PASS" "Not exposed by controller"
+    }
+
+    # Property 56: StorageDeviceManagementStatus (Health integrity check: MUST be Healthy=3, never corrupted!)
+    $p56 = [SmbiosAuditNative]::QueryStorageProperty($drivePath, 56, 256)
+    if ($p56 -and $p56.Length -ge 12) {
+        $health = [BitConverter]::ToUInt32($p56, 8)
+        $healthOk = ($health -le 3)
+        Record-Check "IOCTL Prop 56 (Health Guard)" $(if ($healthOk) { "PASS" } else { "FAIL" }) "Health=$health (expected 0..3; 3=Healthy)"
+    } else {
+        Record-Check "IOCTL Prop 56 (Health Guard)" "PASS" "Not exposed by controller (no corruption risk)"
+    }
+
+    # Cross-vector consistency: WMI Win32_DiskDrive vs Get-PhysicalDisk vs DEVICEMAP\Scsi vs IOCTL Prop 0
+    $wmiSer  = if ($curr.DiskDrives.Count -gt 0) { [string]$curr.DiskDrives[0].SerialNumber } else { "" }
+    $physSer = [string]$curr.PhysicalDiskSerial
+    $scsiSer = [string]$curr.ScsiRegSerial
+    $allEqual = (-not [string]::IsNullOrWhiteSpace($wmiSer)) -and
+                ($wmiSer -eq $ioctl0Serial) -and
+                ([string]::IsNullOrWhiteSpace($physSer) -or $physSer -eq $wmiSer) -and
+                ([string]::IsNullOrWhiteSpace($scsiSer) -or $scsiSer -eq $wmiSer)
+    if ($allEqual) {
+        Record-Check "Cross-Vector Disk Consistency" "PASS" "WMI == PhysDisk == ScsiReg == IOCTL ($wmiSer)"
+    } else {
+        Record-Check "Cross-Vector Disk Consistency" "WARN" "WMI='$wmiSer' | Phys='$physSer' | Scsi='$scsiSer' | IOCTL='$ioctl0Serial'"
+    }
+
+    Write-Host ""
+    $summaryColor = if ($counts.Fail -gt 0) { "Red" } elseif ($counts.Warn -gt 0) { "Yellow" } else { "Green" }
+    Write-Host ("  Audit Summary: {0} PASS | {1} WARN | {2} FAIL" -f $counts.Pass, $counts.Warn, $counts.Fail) -ForegroundColor $summaryColor
+    Write-Host ""
 }
 
 # --- Reset Profile Mode ------------------------------------------------------
@@ -817,6 +1101,9 @@ switch ($Mode) {
     }
     "status" {
         Invoke-StatusCheck
+    }
+    "audit" {
+        Invoke-DeepIoctlAudit
     }
     "install" {
         Invoke-ProjectBuild

@@ -43,8 +43,14 @@
    - Support de `DriverUnload` sécurisé avec compteur atomique `ACTIVE_IRPS` pour permettre la mise à jour à chaud du `.sys`.
 
 3. **Qualité & Vérification** :
-   - **134 tests unitaires** (`cargo test --lib`) couvrant les patchs SMBIOS, NVRAM `v9`, et toutes les structures IOCTL disque (`src/win_disk_patch.rs`).
-   - **Vérification en conditions réelles** (`.\install.ps1 -Mode status`) : 100 % des identifiants (`System UUID`, `System Serial`, `System SKU`, `Baseboard Serial`, `Chassis Serial`, `Chassis AssetTag`, `Processor Serial`, `BIOS Version/Date`, `MachineGuid`, `HardwareId`, `RAM[0..1]`, `Disk[0] Serial`, `Disk[0] ScsiReg`) sont `[SPOOFED]` et synchronisés.
+   - **141 tests unitaires & d'intégration** (`cargo test --target x86_64-pc-windows-msvc`, 0 warning `cargo clippy -- -D warnings` sur les 2 crates UEFI et WDM) couvrant les patchs SMBIOS, NVRAM `v9`, et toutes les structures IOCTL disque (`src/win_disk_patch.rs`).
+   - **Hardening Ring 0 & UEFI (v0.2.1)** :
+     - Correction `StorageAdapterSerialNumberProperty` (`57` au lieu de `56`, empêchant toute corruption de `StorageDeviceManagementStatus.Health`).
+     - Protection Intel RST VMD (`iaStorVD.sys`) sur `PropertyId = 50` (Identify Namespace `CNS=0` : préservation de `NSZE`/`NCAP`/`NUSE`, mutation déterministe `NGUID`/`EUI64`).
+     - Normalisation unifiée de la longueur de série (17 chars) entre `Win32_DiskDrive`, `Get-PhysicalDisk`, `DEVICEMAP\Scsi` et `DeviceIoControl`.
+     - Correction de l'offset `DataBufferOffset` x64 (`24..32`) sur `SCSI_PASS_THROUGH`, ajout du patch structuré `StorageDeviceUniqueIdProperty (3)` (préservant `DriveLayoutSignature`), `IOCTL_SCSI_MINIPORT`, `IOCTL_SCSI_GET_INQUIRY_DATA`, et complétion IRP (`IofCompleteRequest`) sur les chemins d'erreur WDM.
+     - Nouveau mode `.\install.ps1 -Mode audit` (sondes `DeviceIoControl` live sur `\\.\PhysicalDrive0` + contrôle d'intégrité croisé).
+   - **Vérification en conditions réelles** (`.\install.ps1 -Mode status` & `-Mode audit`).
 
 ---
 
@@ -81,12 +87,15 @@
 # 1. Vérifier le statut complet (SMBIOS + Disque + Registre + ESP + Driver)
 .\install.ps1 -Mode status
 
-# 2. Mettre à jour les binaires déjà compilés sans recompiler
+# 2. Audit live Win32 DeviceIoControl + intégrité croisée (PASS / WARN / FAIL)
+.\install.ps1 -Mode audit
+
+# 3. Mettre à jour les binaires déjà compilés sans recompiler
 .\install.ps1 -Mode install-only
 
-# 3. Générer une toute nouvelle identité matérielle au prochain reboot
-.\install.ps1 -Mode reset-uuid
+# 4. Générer une toute nouvelle identité matérielle au prochain reboot
+.\install.ps1 -Mode reset-profile
 
-# 4. Désinstaller complètement (boot UEFI + service noyau SmbiosDiskFilter)
+# 5. Désinstaller complètement (boot UEFI + service noyau SmbiosDiskFilter)
 .\install.ps1 -Mode uninstall
 ```

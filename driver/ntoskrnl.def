@@ -6,6 +6,7 @@ EXPORTS
     IoGetDeviceObjectPointer
     IoAttachDeviceToDeviceStackSafe
     IofCallDriver
+    IofCompleteRequest
     PoCallDriver
     PoStartNextPowerIrp
     ObfDereferenceObject

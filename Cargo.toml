@@ -1,6 +1,6 @@
 [package]
 name = "smbios-spoofer"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "UEFI SMBIOS Spoofer — Full SMBIOS Types 0/1/2/3/4/11/17 + GOP GUI + Auto Chainloader"
 
