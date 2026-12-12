@@ -608,7 +608,13 @@ function Invoke-MultiPcDiscovery {
 }
 
 $readme = Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\README.md") -Raw
-foreach ($needle in @("-Mode discover", "--discover", "MISSING_PARSER", "NOT_OBSERVABLE_FROM_WINDOWS", "OutputPath", "-Mode audit", "-Mode status")) {
+foreach ($needle in @(
+    "-Mode discover", "--discover", "OutputPath", "-Mode audit", "-Mode status",
+    '`OBSERVED`', '`SUPPORTED`', '`PARTIAL`', '`MISSING_PARSER`', '`MALFORMED`',
+    '`UNSUPPORTED`', '`ACCESS_DENIED`', '`UNAVAILABLE`', '`NOT_PROBED`', '`NOT_OBSERVABLE_FROM_WINDOWS`',
+    '0/2/3/50/56', "never overwritten", 'exit `0`', 'exit `1`', 'exit `2`',
+    "simulated two-disk fixture", "SUMMARY observations=38 disks=2 incomplete=False"
+)) {
     Assert-True ($readme.Contains($needle)) "README must document $needle"
 }
 

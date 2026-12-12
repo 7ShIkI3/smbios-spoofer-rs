@@ -328,14 +328,17 @@ Illustrative JSON shape (values abbreviated):
 }
 ```
 
-Example console summary:
+Example console summary — simulated two-disk fixture (counts are fixture-specific, not universal):
 
 ```text
 DISCOVER scope=WINDOWS_LIVE read_only=true
   MISSING_PARSER=1
+  NOT_OBSERVABLE_FROM_WINDOWS=2
   NOT_PROBED=16
-  SUPPORTED=12
-SUMMARY observations=31 disks=2 incomplete=False
+  OBSERVED=1
+  SUPPORTED=2
+  UNSUPPORTED=16
+SUMMARY observations=38 disks=2 incomplete=False
 ```
 
 Offline fixtures and injected providers validate parsing, routing, exit codes, and privacy mechanics only. They do not validate physical firmware/controller coverage; reports from multiple PCs are still required. Discovery is Windows-only in this version and is not a UEFI runtime audit or a hardware spoofing validation.
