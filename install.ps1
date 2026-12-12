@@ -13,24 +13,31 @@
                                   against the pre-spoof snapshot if present, and checks ESP / bcdedit.
       - audit                   : Runs a deep live Win32 DeviceIoControl + WMI + Registry integrity
                                   audit (PhysicalDrive0 IOCTLs 0/2/3/50/56, cross-vector consistency).
+      - discover                : Runs read-only SMBIOS and multi-disk capability discovery.
+                                  Exit codes: 0 complete, 2 incomplete, 1 internal/write error.
       - build-only              : Runs unit tests and compiles the UEFI binary (.efi) only.
       - install-only            : Deploys an already built .efi binary to the ESP and configures bcdedit.
       - reset-profile           : Removes the persisted profile (\EFI\SmbiosSpoofer\uuid.dat) to force
                                   generating new IDs on next reboot.
       - uninstall               : Removes the UEFI boot entry (bcdedit) and cleans up the ESP partition.
 
+.PARAMETER OutputPath
+    Optional path for a new JSON discovery report. Existing files are never overwritten.
+
 .EXAMPLE
     .\install.ps1
     .\install.ps1 -SpoofMac
     .\install.ps1 -Headless -SpoofMac
     .\install.ps1 -Mode status
+    .\install.ps1 -Mode discover -OutputPath .\discovery.json
     .\install.ps1 -Mode uninstall
 #>
 
 [CmdletBinding()]
 param(
-    [ValidateSet("install", "status", "audit", "uninstall", "build-only", "install-only", "install-driver", "uninstall-driver", "reset-profile", "backup-profile", "restore-profile")]
+    [ValidateSet("install", "status", "audit", "discover", "uninstall", "build-only", "install-only", "install-driver", "uninstall-driver", "reset-profile", "backup-profile", "restore-profile")]
     [string]$Mode = "install",
+    [string]$OutputPath = "",
 
     [switch]$Headless,
     [switch]$SpoofMac,
@@ -299,7 +306,7 @@ function Invoke-ProjectBuild {
             $drvKB = [math]::Round((Get-Item $LocalDriverCopy).Length / 1KB, 1)
             Write-Ok "Kernel driver built  : $LocalDriverCopy ($drvKB KB)"
         } else {
-            Write-Warn "Kernel driver build skipped or failed (UEFI binary is still ready)."
+            throw "Kernel driver build failed. Refusing to deploy a stale or missing binary."
         }
     }
 }
@@ -460,8 +467,7 @@ function Install-WindowsDiskFilterDriver {
         if (Test-Path $BuiltDriverPath) {
             Copy-Item -Path $BuiltDriverPath -Destination $LocalDriverCopy -Force
         } else {
-            Write-Warn "smbios-disk-filter.sys not found. Run '.\install.ps1 -Mode build-only' first."
-            return
+            throw "smbios-disk-filter.sys not found. Run '.\install.ps1 -Mode build-only' first."
         }
     }
 
@@ -474,7 +480,7 @@ function Install-WindowsDiskFilterDriver {
         if ($LASTEXITCODE -eq 0) {
             Write-Ok "Enabled Windows Test-Signing mode (bcdedit /set testsigning on) -- takes effect on next reboot."
         } else {
-            Write-Warn "Could not enable testsigning automatically (Secure Boot may still be ON in BIOS: $($tsOut.Trim()))."
+            throw "Could not enable testsigning; driver deployment aborted: $($tsOut.Trim())"
         }
     } else {
         Write-Ok "Windows Test-Signing mode is already active."
@@ -526,40 +532,37 @@ function Install-WindowsDiskFilterDriver {
             }
         }
 
+        if (-not $signedOk) {
+            throw "Both signing methods failed; driver deployment aborted."
+        }
+        $localSignature = Get-AuthenticodeSignature -FilePath $LocalDriverCopy
+        if ($localSignature.Status -ne 'Valid') {
+            throw "Local driver signature is not valid ($($localSignature.Status)); deployment aborted."
+        }
+
         # Stop running filter service cleanly via DriverUnload before replacing .sys
         Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 300
 
         Copy-Item -Path $LocalDriverCopy -Destination $SystemDriverPath -Force
         $verifySig = Get-AuthenticodeSignature -FilePath $SystemDriverPath
-        if ($verifySig.Status -eq 'Valid') {
-            Write-Ok "Signed and deployed kernel filter: $SystemDriverPath (Valid - SHA256)"
-        } else {
-            Write-Warn "Deployed $SystemDriverPath but signature status is: $($verifySig.Status) ($($verifySig.StatusMessage))"
+        if ($verifySig.Status -ne 'Valid') {
+            throw "Deployed driver signature verification failed: $($verifySig.Status) ($($verifySig.StatusMessage))"
         }
+        Write-Ok "Signed and deployed kernel filter: $SystemDriverPath (Valid - SHA256)"
     } catch {
-        Stop-Service -Name $DriverServiceName -Force -ErrorAction SilentlyContinue
-        try {
-            Copy-Item -Path $LocalDriverCopy -Destination $SystemDriverPath -Force
-            Write-Warn "Deployed $SystemDriverPath (Authenticode signing note: $($_.Exception.Message))"
-        } catch {
-            # If the running driver image is locked in memory until reboot, stage via pending rename or temp swap
-            $oldDriverTmp = "$SystemDriverPath.old"
-            Remove-Item -Path $oldDriverTmp -Force -ErrorAction SilentlyContinue
-            Rename-Item -Path $SystemDriverPath -NewName "smbios-disk-filter.sys.old" -Force -ErrorAction SilentlyContinue
-            Copy-Item -Path $LocalDriverCopy -Destination $SystemDriverPath -Force
-            $verifySig = Get-AuthenticodeSignature -FilePath $SystemDriverPath
-            Write-Ok "Replaced in-use kernel filter on disk: $SystemDriverPath ($($verifySig.Status))"
-        }
+        throw "Kernel driver signing/deployment aborted: $($_.Exception.Message)"
     }
 
     # 3. Register standalone kernel service (start= system, safe: never causes 0x7B if blocked)
     $existingSvc = Get-Service -Name $DriverServiceName -ErrorAction SilentlyContinue
     if (-not $existingSvc) {
         & sc.exe create $DriverServiceName type= kernel start= system error= ignore binPath= "System32\drivers\smbios-disk-filter.sys" DisplayName= "SMBIOS Disk Serial Filter" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE." }
         Write-Ok "Registered kernel service '$DriverServiceName' (Start = SYSTEM_START, ErrorControl = Ignore)"
     } else {
         & sc.exe config $DriverServiceName type= kernel start= system error= ignore binPath= "System32\drivers\smbios-disk-filter.sys" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE." }
         Write-Ok "Updated kernel service '$DriverServiceName' configuration"
     }
 
@@ -977,7 +980,11 @@ public static class SmbiosAuditNative {
     if ($p2 -and $p2.Length -ge 16) {
         $ascii2 = [System.Text.Encoding]::ASCII.GetString($p2)
         $leaked2 = ($origDiskPrefix.Length -ge 6) -and ($ascii2.IndexOf($origDiskPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
-        Record-Check "IOCTL Prop 2 (VPD 0x83)" $(if (-not $leaked2) { "PASS" } else { "FAIL" }) "$(if ($leaked2) { 'Factory serial leaked!' } else { "$($p2.Length)B clean (zero factory leak)" })"
+        if ($origDiskPrefix.Length -lt 6) {
+            Record-Check "IOCTL Prop 2 (VPD 0x83)" "WARN" "Baseline unavailable; factory leak not verifiable"
+        } else {
+            Record-Check "IOCTL Prop 2 (VPD 0x83)" $(if (-not $leaked2) { "PASS" } else { "FAIL" }) "$(if ($leaked2) { 'Factory serial leaked!' } else { "$($p2.Length)B clean (zero factory leak)" })"
+        }
     } else {
         Record-Check "IOCTL Prop 2 (VPD 0x83)" "WARN" "Not supported or empty"
     }
@@ -987,7 +994,11 @@ public static class SmbiosAuditNative {
     if ($p3 -and $p3.Length -ge 20) {
         $ascii3 = [System.Text.Encoding]::ASCII.GetString($p3)
         $leaked3 = ($origDiskPrefix.Length -ge 6) -and ($ascii3.IndexOf($origDiskPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0)
-        Record-Check "IOCTL Prop 3 (UniqueId)" $(if (-not $leaked3) { "PASS" } else { "FAIL" }) "$(if ($leaked3) { 'Factory serial leaked!' } else { "$($p3.Length)B clean (GPT layout preserved)" })"
+        if ($origDiskPrefix.Length -lt 6) {
+            Record-Check "IOCTL Prop 3 (UniqueId)" "WARN" "Baseline unavailable; factory leak not verifiable"
+        } else {
+            Record-Check "IOCTL Prop 3 (UniqueId)" $(if (-not $leaked3) { "PASS" } else { "FAIL" }) "$(if ($leaked3) { 'Factory serial leaked!' } else { "$($p3.Length)B clean (GPT layout preserved)" })"
+        }
     } else {
         Record-Check "IOCTL Prop 3 (UniqueId)" "WARN" "Not supported or empty"
     }
@@ -1008,9 +1019,11 @@ public static class SmbiosAuditNative {
                 $nsze = [BitConverter]::ToUInt64($p50, [int]$pOff)
                 Record-Check "IOCTL Prop 50 (NVMe Identify)" $(if ($nsze -gt 0) { "PASS" } else { "WARN" }) "Namespace CNS=0 intact (NSZE=$nsze LBAs)"
             }
+        } else {
+            Record-Check "IOCTL Prop 50 (NVMe Identify)" "WARN" "Invalid protocol data offset"
         }
     } else {
-        Record-Check "IOCTL Prop 50 (NVMe Identify)" "PASS" "Not exposed by controller"
+        Record-Check "IOCTL Prop 50 (NVMe Identify)" "WARN" "Not exposed or unreadable; integrity not verifiable"
     }
 
     # Property 56: StorageDeviceManagementStatus (Health integrity check: MUST be Healthy=3, never corrupted!)
@@ -1020,7 +1033,7 @@ public static class SmbiosAuditNative {
         $healthOk = ($health -le 3)
         Record-Check "IOCTL Prop 56 (Health Guard)" $(if ($healthOk) { "PASS" } else { "FAIL" }) "Health=$health (expected 0..3; 3=Healthy)"
     } else {
-        Record-Check "IOCTL Prop 56 (Health Guard)" "PASS" "Not exposed by controller (no corruption risk)"
+        Record-Check "IOCTL Prop 56 (Health Guard)" "WARN" "Not exposed or unreadable; health not verifiable"
     }
 
     # Cross-vector consistency: WMI Win32_DiskDrive vs Get-PhysicalDisk vs DEVICEMAP\Scsi vs IOCTL Prop 0
@@ -1041,6 +1054,9 @@ public static class SmbiosAuditNative {
     $summaryColor = if ($counts.Fail -gt 0) { "Red" } elseif ($counts.Warn -gt 0) { "Yellow" } else { "Green" }
     Write-Host ("  Audit Summary: {0} PASS | {1} WARN | {2} FAIL" -f $counts.Pass, $counts.Warn, $counts.Fail) -ForegroundColor $summaryColor
     Write-Host ""
+    if ($counts.Fail -gt 0) {
+        throw "Deep IOCTL audit failed with $($counts.Fail) failing check(s)."
+    }
 }
 
 # --- Reset Profile Mode ------------------------------------------------------
@@ -1121,6 +1137,8 @@ function Invoke-Uninstall {
 
 Write-Banner
 
+. (Join-Path $ProjectRoot "tools\discover.ps1")
+
 switch ($Mode) {
     "build-only" {
         Invoke-ProjectBuild
@@ -1131,6 +1149,11 @@ switch ($Mode) {
     }
     "audit" {
         Invoke-DeepIoctlAudit
+    }
+    "discover" {
+        $discoveryReport = Invoke-MultiPcDiscovery -OutputPath $OutputPath
+        if ($discoveryReport.collection_incomplete) { exit 2 }
+        exit 0
     }
     "install" {
         Invoke-ProjectBuild

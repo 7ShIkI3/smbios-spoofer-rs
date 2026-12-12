@@ -392,5 +392,34 @@ Assert-True (-not $storagePrivacyJson.Contains($storageRawNumericPrefix)) "Stora
 $storageRawValueProperties = @($storagePrivacyObs.PSObject.Properties | Where-Object { $_.Value -is [byte[]] })
 Assert-Equal 0 $storageRawValueProperties.Count "Storage observations must not contain byte arrays"
 
+$fakeRaw = New-RawSmbios $unknown
+$fakeSmbios = { [pscustomobject]@{ Status="OBSERVED"; RawBytes=$fakeRaw; Reason="" } }
+$fakeDisks = { @(
+    [pscustomobject]@{ Path="\\.\PhysicalDrive0"; DeviceId="0"; BusType="NVMe" },
+    [pscustomobject]@{ Path="\\.\PhysicalDrive1"; DeviceId="1"; BusType="SATA" }
+) }
+$fakeProperty = {
+    param($Path, $PropertyId)
+    if ($PropertyId -eq 50) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$nvme; Reason="" } }
+    return [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="Simulated unsupported property" }
+}
+$report = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $fakeProperty
+Assert-Equal 1 @($report.observations | Where-Object { $_.domain -eq "UEFI" }).Count "UEFI must have one explicit non-observable status"
+Assert-Equal 1 @($report.observations | Where-Object { $_.device -eq "\\.\PhysicalDrive1" -and $_.property -eq 50 }).Count "Second disk must include property 50"
+$json = $report | ConvertTo-Json -Depth 8
+Assert-True ($json -notmatch "CDA7N|YF0W|MachineGuid|SerialNumber|raw_bytes") "JSON must not contain identifiers or raw buffers"
+
+$existing = Join-Path ([System.IO.Path]::GetTempPath()) "existing-discovery-$PID-$([guid]::NewGuid().ToString('N')).json"
+Set-Content -LiteralPath $existing -Value "keep" -Encoding UTF8
+$threw = $false
+try { Write-DiscoveryReport -Report $report -Path $existing } catch { $threw = $true }
+Assert-True $threw "Existing JSON must never be overwritten"
+Assert-Equal "keep" (Get-Content -LiteralPath $existing -Raw).Trim() "Existing JSON content must remain unchanged"
+Remove-Item -LiteralPath $existing -Force
+
+$deniedProperty = { param($Path, $PropertyId) [pscustomobject]@{ Status="ACCESS_DENIED"; RawBytes=@(); Reason="Simulated denial" } }
+$denied = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $deniedProperty
+Assert-True $denied.collection_incomplete "Access denied must make collection incomplete"
+
 if ($script:Failures -gt 0) { exit 1 }
 Write-Host "Discovery tests: OK"

@@ -179,3 +179,174 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
     }
     return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "SUPPORTED" -ObservedFormat $format -Reason "Recognized protocol descriptor and bounded payload" -RawBytes $Buffer
 }
+
+
+function Initialize-DiscoveryNative {
+    if ("SmbiosDiscoveryNative" -as [type]) { return }
+    Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class SmbiosDiscoveryNative {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern uint GetSystemFirmwareTable(uint provider, uint id, byte[] buffer, uint size);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool DeviceIoControl(IntPtr device, uint code, byte[] input, uint inputSize, byte[] output, uint outputSize, out uint returned, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    public static byte[] ReadSmbios(out uint error) {
+        error = 0;
+        uint signature = 0x524D5342; // RSMB in little-endian provider order
+        uint size = GetSystemFirmwareTable(signature, 0, null, 0);
+        if (size == 0 || size > 1048576) { error = (uint)Marshal.GetLastWin32Error(); return null; }
+        byte[] buffer = new byte[size];
+        uint written = GetSystemFirmwareTable(signature, 0, buffer, size);
+        if (written != size) { error = (uint)Marshal.GetLastWin32Error(); return null; }
+        return buffer;
+    }
+
+    public static byte[] QueryProperty(string path, uint propertyId, out uint error) {
+        error = 0;
+        IntPtr handle = CreateFileW(path, 0, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) { error = (uint)Marshal.GetLastWin32Error(); return null; }
+        try {
+            bool protocol = propertyId == 49 || propertyId == 50 || propertyId == 67 || propertyId == 68;
+            int size = protocol ? 48 + 4096 : 65536;
+            byte[] input = new byte[size];
+            BitConverter.GetBytes(propertyId).CopyTo(input, 0);
+            BitConverter.GetBytes((uint)0).CopyTo(input, 4);
+            if (protocol) {
+                BitConverter.GetBytes((uint)3).CopyTo(input, 8);
+                BitConverter.GetBytes((uint)1).CopyTo(input, 12);
+                BitConverter.GetBytes((uint)1).CopyTo(input, 16);
+                BitConverter.GetBytes((uint)40).CopyTo(input, 24);
+                BitConverter.GetBytes((uint)4096).CopyTo(input, 28);
+            }
+            byte[] output = new byte[size];
+            uint returned = 0;
+            bool ok = DeviceIoControl(handle, 0x002D1400, input, (uint)input.Length, output, (uint)output.Length, out returned, IntPtr.Zero);
+            if (!ok || returned == 0 || returned > (uint)output.Length) {
+                error = ok ? 87u : (uint)Marshal.GetLastWin32Error();
+                return null;
+            }
+            byte[] trimmed = new byte[returned];
+            Array.Copy(output, trimmed, (int)returned);
+            return trimmed;
+        } finally { CloseHandle(handle); }
+    }
+}
+"@
+}
+
+function Read-RawSmbiosInventory {
+    try {
+        Initialize-DiscoveryNative
+        [uint32]$error = 0
+        $bytes = [SmbiosDiscoveryNative]::ReadSmbios([ref]$error)
+        if ($bytes) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$bytes; Reason="" } }
+        return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="GetSystemFirmwareTable error=$error" }
+    } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason=$_.Exception.Message } }
+}
+
+function Get-PhysicalDiskInventory {
+    return @(Get-PhysicalDisk | Sort-Object DeviceId | ForEach-Object {
+        [pscustomobject]@{ Path="\\.\PhysicalDrive$($_.DeviceId)"; DeviceId=[string]$_.DeviceId; BusType=[string]$_.BusType }
+    })
+}
+
+function Read-StoragePropertyInventory([string]$Path, [uint32]$PropertyId) {
+    try {
+        Initialize-DiscoveryNative
+        [uint32]$error = 0
+        $bytes = [SmbiosDiscoveryNative]::QueryProperty($Path, $PropertyId, [ref]$error)
+        if ($bytes) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$bytes; Reason="" } }
+        $status = $(if ($error -eq 5) { "ACCESS_DENIED" } elseif ($error -in @(1,50,87,1168)) { "UNSUPPORTED" } else { "UNAVAILABLE" })
+        return [pscustomobject]@{ Status=$status; RawBytes=@(); Reason="Storage query error=$error" }
+    } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason=$_.Exception.Message } }
+}
+
+function Write-DiscoveryReport([pscustomobject]$Report, [string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if (Test-Path -LiteralPath $full) { throw "Refusing to overwrite existing report: $full" }
+    $parent = Split-Path -Parent $full
+    if (-not (Test-Path -LiteralPath $parent)) { throw "Report directory does not exist: $parent" }
+    $json = $Report | ConvertTo-Json -Depth 8
+    [System.IO.File]::WriteAllText($full, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Invoke-MultiPcDiscovery {
+    param(
+        [string]$OutputPath = "",
+        [scriptblock]$SmbiosProvider = { Read-RawSmbiosInventory },
+        [scriptblock]$DiskProvider = { Get-PhysicalDiskInventory },
+        [scriptblock]$PropertyProvider = { param($Path, $PropertyId) Read-StoragePropertyInventory -Path $Path -PropertyId $PropertyId }
+    )
+    $observations = New-Object System.Collections.Generic.List[object]
+    $incomplete = $false
+    try {
+        $smbios = & $SmbiosProvider
+        if ($smbios.Status -eq "OBSERVED") {
+            @(ConvertTo-SmbiosInventory -RawBytes $smbios.RawBytes) | ForEach-Object { $observations.Add($_) }
+        } else {
+            $incomplete = $true
+            $observations.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus $smbios.Status -Reason $smbios.Reason))
+        }
+    } catch {
+        $incomplete = $true
+        $observations.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus "UNAVAILABLE" -Reason $_.Exception.Message))
+    }
+    $observations.Add((New-DiscoveryObservation -Domain "UEFI" -ParserStatus "NOT_OBSERVABLE_FROM_WINDOWS" -Reason "Pre-boot protocols require the separate UEFI audit path"))
+
+    $disks = @()
+    try { $disks = @(& $DiskProvider) } catch {
+        $incomplete = $true
+        $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -ParserStatus "UNAVAILABLE" -Reason $_.Exception.Message))
+    }
+    $properties = @(0, 2, 3, 49, 50, 56, 57, 67, 68)
+    $notProbed = @("IOCTL_STORAGE_PROTOCOL_COMMAND", "SMART_RCV_DRIVE_DATA", "IOCTL_ATA_PASS_THROUGH", "IOCTL_ATA_PASS_THROUGH_DIRECT", "IOCTL_SCSI_PASS_THROUGH", "IOCTL_SCSI_PASS_THROUGH_DIRECT", "IOCTL_SCSI_MINIPORT", "IOCTL_SCSI_GET_INQUIRY_DATA")
+    foreach ($disk in $disks) {
+        foreach ($propertyId in $properties) {
+            try {
+                $native = & $PropertyProvider $disk.Path ([uint32]$propertyId)
+                if ($native.Status -eq "OBSERVED") {
+                    $observations.Add((Get-ObservedStorageFormat -PropertyId ([uint32]$propertyId) -Buffer $native.RawBytes -Device $disk.Path))
+                } else {
+                    if ($native.Status -in @("ACCESS_DENIED", "UNAVAILABLE")) { $incomplete = $true }
+                    $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $disk.Path -Property $propertyId -ParserStatus $native.Status -Reason $native.Reason))
+                }
+            } catch {
+                $incomplete = $true
+                $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $disk.Path -Property $propertyId -ParserStatus "UNAVAILABLE" -Reason $_.Exception.Message))
+            }
+        }
+        foreach ($ioctl in $notProbed) {
+            $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $disk.Path -Ioctl $ioctl -ParserStatus "NOT_PROBED" -Reason "Read-only discovery does not issue active PassThrough or SMART commands"))
+        }
+    }
+    $report = [pscustomobject]@{
+        schema_version = 1
+        captured_at = [DateTimeOffset]::Now.ToString("o")
+        source = "WINDOWS_LIVE"
+        read_only = $true
+        collection_incomplete = $incomplete
+        observations = $observations.ToArray()
+    }
+    Write-Host "DISCOVER scope=WINDOWS_LIVE read_only=true"
+    foreach ($obs in $observations) {
+        $target = $(if ($obs.device) { $obs.device } elseif ($null -ne $obs.structure_type) { "SMBIOS type=$($obs.structure_type)" } else { $obs.domain })
+        $property = $(if ($null -ne $obs.property) { " property=$($obs.property)" } else { "" })
+        $format = $(if ($obs.observed_format) { $obs.observed_format } elseif ($obs.ioctl) { $obs.ioctl } else { "-" })
+        Write-Host ("{0}{1} status={2} format={3} detail={4}" -f $target, $property, $obs.parser_status, $format, $obs.reason)
+    }
+    $observations | Group-Object parser_status | Sort-Object Name | ForEach-Object { Write-Host ("  {0}={1}" -f $_.Name, $_.Count) }
+    Write-Host ("SUMMARY observations={0} disks={1} incomplete={2}" -f $observations.Count, $disks.Count, $incomplete)
+    if ($OutputPath) {
+        Write-DiscoveryReport -Report $report -Path $OutputPath
+        Write-Host "JSON report written: $OutputPath"
+    }
+    return $report
+}
