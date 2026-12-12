@@ -607,5 +607,10 @@ function Invoke-MultiPcDiscovery {
     Remove-Item -LiteralPath $reviewTemp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+$readme = Get-Content -LiteralPath (Join-Path $PSScriptRoot "..\README.md") -Raw
+foreach ($needle in @("-Mode discover", "--discover", "MISSING_PARSER", "NOT_OBSERVABLE_FROM_WINDOWS", "OutputPath", "-Mode audit", "-Mode status")) {
+    Assert-True ($readme.Contains($needle)) "README must document $needle"
+}
+
 if ($script:Failures -gt 0) { exit 1 }
 Write-Host "Discovery tests: OK"
