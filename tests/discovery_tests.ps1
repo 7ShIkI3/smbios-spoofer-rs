@@ -276,6 +276,20 @@ $nvme.CopyTo($sizeBeyondPayload, 0)
 $sizeBeyondPayloadObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $sizeBeyondPayload
 Assert-Equal "MALFORMED" $sizeBeyondPayloadObs.parser_status "Protocol Size exceeding the declared payload bounds must be rejected"
 
+$overlappingNvme = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]64).CopyTo($overlappingNvme, 0)
+$overlappingNvmeObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $overlappingNvme
+Assert-Equal "MALFORMED" $overlappingNvmeObs.parser_status "NVMe payload must not overlap the fixed structure"
+
+$extendedNvme = New-Object byte[] (64 + 4096)
+$nvme.CopyTo($extendedNvme, 0)
+[BitConverter]::GetBytes([uint32]64).CopyTo($extendedNvme, 0)
+[BitConverter]::GetBytes([uint32]$extendedNvme.Length).CopyTo($extendedNvme, 4)
+[BitConverter]::GetBytes([uint32]56).CopyTo($extendedNvme, 24)
+$extendedNvmeObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $extendedNvme
+Assert-Equal "NVME_IDENTIFY_CONTROLLER" $extendedNvmeObs.observed_format "Extended NVMe descriptor must retain its format"
+Assert-Equal "SUPPORTED" $extendedNvmeObs.parser_status "NVMe dataStart equal to Version must be supported"
+
 $shortAta = [byte[]]($ata[0..19])
 $shortAtaObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $shortAta
 Assert-Equal "NOT_PROBED" $shortAtaObs.parser_status "Identifiable ATA in a twenty-byte buffer must be NOT_PROBED"

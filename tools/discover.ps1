@@ -163,6 +163,9 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason "ProtocolDataOffset is outside the returned buffer" -RawBytes $Buffer
     }
     $dataStart = 8 + [int]$relativeOffset
+    if ($dataStart -lt $version) {
+        return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason "Protocol payload overlaps the fixed structure" -RawBytes $Buffer
+    }
     $remaining = $Buffer.Length - $dataStart
     if ($dataLength -gt [uint64]$remaining) {
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "PARTIAL" -ObservedFormat $format -Reason ("Protocol data is truncated: declared={0}, available={1}" -f $dataLength, $remaining) -RawBytes $Buffer
