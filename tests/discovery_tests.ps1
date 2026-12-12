@@ -148,7 +148,10 @@ $descriptorCases = @(
     @{ Id = 57; Length = 16; Format = "STORAGE_ADAPTER_SERIAL_NUMBER" }
 )
 foreach ($case in $descriptorCases) {
-    $descriptorObs = Get-ObservedStorageFormat -PropertyId $case.Id -Buffer (New-Object byte[] $case.Length)
+    $descriptorBuffer = New-Object byte[] $case.Length
+    [BitConverter]::GetBytes([uint32]$case.Length).CopyTo($descriptorBuffer, 0)
+    [BitConverter]::GetBytes([uint32]$case.Length).CopyTo($descriptorBuffer, 4)
+    $descriptorObs = Get-ObservedStorageFormat -PropertyId $case.Id -Buffer $descriptorBuffer
     Assert-Equal $case.Format $descriptorObs.observed_format "Descriptor format for property $($case.Id)"
     Assert-Equal "SUPPORTED" $descriptorObs.parser_status "Descriptor parser for property $($case.Id)"
 }
@@ -198,6 +201,94 @@ $smart = $nvme.Clone()
 [BitConverter]::GetBytes([uint32]0xB0).CopyTo($smart, 16)
 $smartObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $smart
 Assert-Equal "NOT_PROBED" $smartObs.parser_status "SMART requests must not be probed"
+
+$zeroVersion = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]0).CopyTo($zeroVersion, 0)
+$zeroVersionObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $zeroVersion
+Assert-Equal "MALFORMED" $zeroVersionObs.parser_status "Zero descriptor Version must be rejected"
+
+$zeroSize = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]0).CopyTo($zeroSize, 4)
+$zeroSizeObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $zeroSize
+Assert-Equal "MALFORMED" $zeroSizeObs.parser_status "Zero descriptor Size must be rejected"
+
+$zeroDescriptor = New-Object byte[] 40
+$zeroDescriptorObs = Get-ObservedStorageFormat -PropertyId 0 -Buffer $zeroDescriptor
+Assert-Equal "MALFORMED" $zeroDescriptorObs.parser_status "All-zero non-protocol descriptor must be rejected"
+
+$inconsistentHeader = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]44).CopyTo($inconsistentHeader, 0)
+$inconsistentHeaderObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $inconsistentHeader
+Assert-Equal "MALFORMED" $inconsistentHeaderObs.parser_status "Inconsistent protocol Version and Size must be rejected"
+
+$inconsistentDescriptor = New-Object byte[] 40
+[BitConverter]::GetBytes([uint32]40).CopyTo($inconsistentDescriptor, 0)
+[BitConverter]::GetBytes([uint32]36).CopyTo($inconsistentDescriptor, 4)
+$inconsistentDescriptorObs = Get-ObservedStorageFormat -PropertyId 0 -Buffer $inconsistentDescriptor
+Assert-Equal "MALFORMED" $inconsistentDescriptorObs.parser_status "Inconsistent descriptor Version and Size must be rejected"
+
+$versionBeyondBuffer = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]($nvme.Length + 1)).CopyTo($versionBeyondBuffer, 0)
+$versionBeyondBufferObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $versionBeyondBuffer
+Assert-Equal "MALFORMED" $versionBeyondBufferObs.parser_status "Version beyond the returned buffer must be rejected"
+
+$sizeBeyondBuffer = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]($nvme.Length + 1)).CopyTo($sizeBeyondBuffer, 4)
+$sizeBeyondBufferObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $sizeBeyondBuffer
+Assert-Equal "MALFORMED" $sizeBeyondBufferObs.parser_status "Size beyond the returned buffer must be rejected"
+
+$oversizedDescriptor = New-Object byte[] 40
+[BitConverter]::GetBytes([uint32]41).CopyTo($oversizedDescriptor, 0)
+[BitConverter]::GetBytes([uint32]41).CopyTo($oversizedDescriptor, 4)
+$oversizedDescriptorObs = Get-ObservedStorageFormat -PropertyId 0 -Buffer $oversizedDescriptor
+Assert-Equal "MALFORMED" $oversizedDescriptorObs.parser_status "Descriptor larger than its buffer must be rejected"
+
+$undersizedHeader = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]40).CopyTo($undersizedHeader, 0)
+[BitConverter]::GetBytes([uint32]40).CopyTo($undersizedHeader, 4)
+$undersizedHeaderObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $undersizedHeader
+Assert-Equal "MALFORMED" $undersizedHeaderObs.parser_status "Descriptor fields below the required structure size must be rejected"
+
+$minimumCases = @(
+    @{ Id = 0; Length = 40 }, @{ Id = 2; Length = 12 }, @{ Id = 3; Length = 20 },
+    @{ Id = 49; Length = 48 }, @{ Id = 50; Length = 48 }, @{ Id = 56; Length = 12 },
+    @{ Id = 57; Length = 16 }, @{ Id = 67; Length = 48 }, @{ Id = 68; Length = 48 }
+)
+foreach ($case in $minimumCases) {
+    $minimumBuffer = New-Object byte[] ($case.Length - 1)
+    [BitConverter]::GetBytes([uint32]($case.Length - 1)).CopyTo($minimumBuffer, 0)
+    [BitConverter]::GetBytes([uint32]($case.Length - 1)).CopyTo($minimumBuffer, 4)
+    $minimumObs = Get-ObservedStorageFormat -PropertyId $case.Id -Buffer $minimumBuffer
+    Assert-Equal "MALFORMED" $minimumObs.parser_status "Property $($case.Id) must reject a minimum-minus-one buffer"
+}
+
+foreach ($unsupportedProperty in @(1, 4, 48, 51, 55, 66, 69)) {
+    $unsupportedObs = Get-ObservedStorageFormat -PropertyId $unsupportedProperty -Buffer $nvme
+    Assert-Equal "UNSUPPORTED" $unsupportedObs.parser_status "Neighboring property $unsupportedProperty must remain unsupported"
+}
+
+$ataBadOffset = $ata.Clone()
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($ataBadOffset, 24)
+$ataBadOffsetObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $ataBadOffset
+Assert-Equal "NOT_PROBED" $ataBadOffsetObs.parser_status "ATA with a hostile offset must remain NOT_PROBED"
+
+$scsiTruncated = $scsi.Clone()
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($scsiTruncated, 28)
+$scsiTruncatedObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $scsiTruncated
+Assert-Equal "NOT_PROBED" $scsiTruncatedObs.parser_status "SCSI with excessive data length must remain NOT_PROBED"
+
+$smartInvalid = $smart.Clone()
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($smartInvalid, 24)
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($smartInvalid, 28)
+$smartInvalidObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $smartInvalid
+Assert-Equal "NOT_PROBED" $smartInvalidObs.parser_status "SMART with invalid offset and length must remain NOT_PROBED"
+
+$ataInvalidHeader = $ata.Clone()
+[BitConverter]::GetBytes([uint32]0).CopyTo($ataInvalidHeader, 0)
+[BitConverter]::GetBytes([uint32]0).CopyTo($ataInvalidHeader, 4)
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($ataInvalidHeader, 24)
+$ataInvalidHeaderObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $ataInvalidHeader
+Assert-Equal "NOT_PROBED" $ataInvalidHeaderObs.parser_status "NOT_PROBED must take priority over protocol header validation"
 
 $truncatedProtocol = $nvme.Clone()
 [BitConverter]::GetBytes([uint32]8192).CopyTo($truncatedProtocol, 28)
