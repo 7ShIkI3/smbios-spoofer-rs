@@ -120,5 +120,119 @@ $before = $raw.Clone()
 [void](ConvertTo-SmbiosInventory -RawBytes $raw)
 Assert-True ([System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($before, $raw)) "Inspection must not mutate input"
 
+$nvme = New-Object byte[] (48 + 4096)
+[BitConverter]::GetBytes([uint32]48).CopyTo($nvme, 0)
+[BitConverter]::GetBytes([uint32]48).CopyTo($nvme, 4)
+[BitConverter]::GetBytes([uint32]3).CopyTo($nvme, 8)
+[BitConverter]::GetBytes([uint32]1).CopyTo($nvme, 12)
+[BitConverter]::GetBytes([uint32]1).CopyTo($nvme, 16)
+[BitConverter]::GetBytes([uint32]40).CopyTo($nvme, 24)
+[BitConverter]::GetBytes([uint32]4096).CopyTo($nvme, 28)
+$nvmeObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $nvme -Device "\\.\PhysicalDrive0"
+Assert-Equal "NVME_IDENTIFY_CONTROLLER" $nvmeObs.observed_format "NVMe controller format"
+Assert-Equal "SUPPORTED" $nvmeObs.parser_status "NVMe controller parser"
+Assert-Equal "STORAGE" $nvmeObs.domain "Storage observation domain"
+Assert-Equal 50 $nvmeObs.property "Storage property must be retained"
+
+foreach ($protocolProperty in @(49, 67, 68)) {
+    $protocolObs = Get-ObservedStorageFormat -PropertyId $protocolProperty -Buffer $nvme
+    Assert-Equal "NVME_IDENTIFY_CONTROLLER" $protocolObs.observed_format "NVMe controller format for property $protocolProperty"
+    Assert-Equal "SUPPORTED" $protocolObs.parser_status "NVMe controller parser for property $protocolProperty"
+}
+
+$descriptorCases = @(
+    @{ Id = 0; Length = 40; Format = "STORAGE_DEVICE_DESCRIPTOR" },
+    @{ Id = 2; Length = 12; Format = "STORAGE_DEVICE_ID_DESCRIPTOR" },
+    @{ Id = 3; Length = 20; Format = "STORAGE_DEVICE_UNIQUE_IDENTIFIER" },
+    @{ Id = 56; Length = 12; Format = "STORAGE_DEVICE_MANAGEMENT_STATUS" },
+    @{ Id = 57; Length = 16; Format = "STORAGE_ADAPTER_SERIAL_NUMBER" }
+)
+foreach ($case in $descriptorCases) {
+    $descriptorObs = Get-ObservedStorageFormat -PropertyId $case.Id -Buffer (New-Object byte[] $case.Length)
+    Assert-Equal $case.Format $descriptorObs.observed_format "Descriptor format for property $($case.Id)"
+    Assert-Equal "SUPPORTED" $descriptorObs.parser_status "Descriptor parser for property $($case.Id)"
+}
+$shortDescriptor = Get-ObservedStorageFormat -PropertyId 0 -Buffer (New-Object byte[] 39)
+Assert-Equal "MALFORMED" $shortDescriptor.parser_status "Short descriptor header must be rejected"
+
+$hostile = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]::MaxValue).CopyTo($hostile, 24)
+$hostileBefore = $hostile.Clone()
+$hostileObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $hostile
+Assert-Equal "MALFORMED" $hostileObs.parser_status "Hostile protocol offset must be rejected"
+Assert-True ([System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($hostileBefore, $hostile)) "Storage inspection must not mutate input"
+
+$unknownProp = Get-ObservedStorageFormat -PropertyId 58 -Buffer ([byte[]](1,2,3,4))
+Assert-Equal "UNSUPPORTED" $unknownProp.parser_status "Unknown property must not be guessed"
+
+$nvmeNamespace = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]0).CopyTo($nvmeNamespace, 16)
+$nvmeNamespaceObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $nvmeNamespace
+Assert-Equal "NVME_IDENTIFY_NAMESPACE" $nvmeNamespaceObs.observed_format "NVMe namespace request must be classified"
+Assert-Equal "NOT_PROBED" $nvmeNamespaceObs.parser_status "NVMe namespace request must not be probed"
+
+$nvmeOther = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]2).CopyTo($nvmeOther, 16)
+$nvmeOtherObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $nvmeOther
+Assert-Equal "NOT_PROBED" $nvmeOtherObs.parser_status "Other NVMe Identify requests must not be probed"
+
+$nvmeLog = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]2).CopyTo($nvmeLog, 12)
+$nvmeLogObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $nvmeLog
+Assert-Equal "NOT_PROBED" $nvmeLogObs.parser_status "NVMe log-page requests must not be probed"
+
+$ata = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]2).CopyTo($ata, 8)
+$ataObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $ata
+Assert-Equal "ATA_IDENTIFY_DEVICE" $ataObs.observed_format "ATA request must be classified"
+Assert-Equal "NOT_PROBED" $ataObs.parser_status "ATA PassThrough requests must not be probed"
+
+$scsi = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]1).CopyTo($scsi, 8)
+$scsiObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $scsi
+Assert-Equal "NOT_PROBED" $scsiObs.parser_status "SCSI PassThrough requests must not be probed"
+
+$smart = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]2).CopyTo($smart, 8)
+[BitConverter]::GetBytes([uint32]2).CopyTo($smart, 12)
+[BitConverter]::GetBytes([uint32]0xB0).CopyTo($smart, 16)
+$smartObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $smart
+Assert-Equal "NOT_PROBED" $smartObs.parser_status "SMART requests must not be probed"
+
+$truncatedProtocol = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]8192).CopyTo($truncatedProtocol, 28)
+$truncatedProtocolObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $truncatedProtocol
+Assert-Equal "PARTIAL" $truncatedProtocolObs.parser_status "Truncated protocol payload must be partial"
+
+$shortIdentify = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]512).CopyTo($shortIdentify, 28)
+$shortIdentifyObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $shortIdentify
+Assert-Equal "PARTIAL" $shortIdentifyObs.parser_status "Short NVMe Identify Controller payload must be partial"
+
+$storageCanaryValues = [string[]]@(
+    "CANARY-STORAGE-SERIAL-ZX927Q",
+    "00112233-4455-6677-8899-aabbccddeeff",
+    "02:11:22:33:44:55",
+    "CANARY-GPT-01234567-89ab-cdef-0123-456789abcdef",
+    "CANARY-STORAGE-HOST-ZX927"
+)
+$storageCanaryBytes = [System.Text.Encoding]::ASCII.GetBytes($storageCanaryValues -join "|")
+$storagePrivacy = $nvme.Clone()
+$storageCanaryBytes.CopyTo($storagePrivacy, 48)
+$storagePrivacyObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $storagePrivacy
+$storagePrivacyJson = $storagePrivacyObs | ConvertTo-Json -Depth 6 -Compress
+for ($i = 0; $i -lt $storageCanaryValues.Count; $i++) {
+    Assert-True ($storagePrivacyJson.IndexOf($storageCanaryValues[$i], [System.StringComparison]::Ordinal) -lt 0) "Storage privacy canary $($i + 1) must not leak"
+}
+Assert-True (-not ($storagePrivacyJson -match "raw_bytes|raw_buffer|RawBytes|RawBuffer")) "Storage JSON must not expose a raw-buffer property"
+$storageRawHex = [BitConverter]::ToString($storagePrivacy)
+$storageRawBase64 = [Convert]::ToBase64String($storagePrivacy)
+$storageRawNumericPrefix = ($storagePrivacy[0..15] -join ",")
+Assert-True ($storagePrivacyJson.IndexOf($storageRawHex, [System.StringComparison]::Ordinal) -lt 0) "Storage JSON must not expose hexadecimal raw data"
+Assert-True ($storagePrivacyJson.IndexOf($storageRawBase64, [System.StringComparison]::Ordinal) -lt 0) "Storage JSON must not expose Base64 raw data"
+Assert-True (-not $storagePrivacyJson.Contains($storageRawNumericPrefix)) "Storage JSON must not expose a raw byte array"
+$storageRawValueProperties = @($storagePrivacyObs.PSObject.Properties | Where-Object { $_.Value -is [byte[]] })
+Assert-Equal 0 $storageRawValueProperties.Count "Storage observations must not contain byte arrays"
+
 if ($script:Failures -gt 0) { exit 1 }
 Write-Host "Discovery tests: OK"
