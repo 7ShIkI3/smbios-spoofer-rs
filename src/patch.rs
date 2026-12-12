@@ -111,8 +111,7 @@ fn u16_to_ascii_slice<'a>(src: &[u16], dst: &'a mut [u8; 64]) -> &'a [u8] {
 /// Édite un champ chaîne d'une structure SMBIOS et synchronise optionnellement
 /// via `EFI_SMBIOS_PROTOCOL.UpdateString`.
 unsafe fn edit_field_and_sync(
-    table_ptr: *mut u8,
-    header_len: usize,
+    table: &smbios::SmbiosStruct,
     handle: u16,
     field_index: u8,
     new_u16: &[u16],
@@ -126,7 +125,13 @@ unsafe fn edit_field_and_sync(
         return false;
     }
     unsafe {
-        smbios::edit_string(table_ptr, header_len, field_index, slice);
+        smbios::edit_string(
+            table.ptr.raw as *mut u8,
+            table.header_length(),
+            field_index,
+            slice,
+            table.structure_length(),
+        );
     }
     let _ = smbios::update_string_via_protocol(handle, field_index, slice);
     true
@@ -152,8 +157,6 @@ pub unsafe fn patch_type0_at(
         return false;
     };
 
-    let table_ptr = table.ptr.raw as *mut u8;
-    let header_len = table.header_length();
     let handle = table.handle();
 
     let bios_vendor = config.bios_vendor;
@@ -162,21 +165,9 @@ pub unsafe fn patch_type0_at(
 
     unsafe {
         // Note : on ne remplace le BIOS Vendor que s'il diffère ou est configuré
-        edit_field_and_sync(table_ptr, header_len, handle, type0.vendor, &bios_vendor);
-        edit_field_and_sync(
-            table_ptr,
-            header_len,
-            handle,
-            type0.bios_version,
-            &bios_version,
-        );
-        edit_field_and_sync(
-            table_ptr,
-            header_len,
-            handle,
-            type0.bios_release_date,
-            &bios_date,
-        );
+        edit_field_and_sync(&table, handle, type0.vendor, &bios_vendor);
+        edit_field_and_sync(&table, handle, type0.bios_version, &bios_version);
+        edit_field_and_sync(&table, handle, type0.bios_release_date, &bios_date);
     }
 
     true
@@ -219,20 +210,14 @@ pub unsafe fn patch_type1_at(
     // 2. Spoof System Serial Number
     let system_serial = config.system_serial;
     unsafe {
-        edit_field_and_sync(
-            table_ptr,
-            header_len,
-            handle,
-            type1.serial_number,
-            &system_serial,
-        );
+        edit_field_and_sync(&table, handle, type1.serial_number, &system_serial);
     }
 
     // 3. Spoof System SKU Number (SMBIOS 2.4+, offset 0x19)
     if header_len >= 0x1A {
         let system_sku = config.system_sku;
         unsafe {
-            edit_field_and_sync(table_ptr, header_len, handle, type1.sku_number, &system_sku);
+            edit_field_and_sync(&table, handle, type1.sku_number, &system_sku);
         }
     }
 
@@ -260,7 +245,6 @@ pub unsafe fn patch_type2_at(
         return false;
     };
 
-    let table_ptr = table.ptr.raw as *mut u8;
     let header_len = table.header_length();
     let handle = table.handle();
 
@@ -268,21 +252,9 @@ pub unsafe fn patch_type2_at(
     let baseboard_asset_tag = config.baseboard_asset_tag;
 
     unsafe {
-        edit_field_and_sync(
-            table_ptr,
-            header_len,
-            handle,
-            type2.serial_number,
-            &baseboard_serial,
-        );
+        edit_field_and_sync(&table, handle, type2.serial_number, &baseboard_serial);
         if header_len >= 0x09 {
-            edit_field_and_sync(
-                table_ptr,
-                header_len,
-                handle,
-                type2.asset_tag,
-                &baseboard_asset_tag,
-            );
+            edit_field_and_sync(&table, handle, type2.asset_tag, &baseboard_asset_tag);
         }
     }
 
@@ -310,28 +282,14 @@ pub unsafe fn patch_type3_at(
         return false;
     };
 
-    let table_ptr = table.ptr.raw as *mut u8;
-    let header_len = table.header_length();
     let handle = table.handle();
 
     let chassis_serial = config.chassis_serial;
     let chassis_asset_tag = config.chassis_asset_tag;
 
     unsafe {
-        edit_field_and_sync(
-            table_ptr,
-            header_len,
-            handle,
-            type3.serial_number,
-            &chassis_serial,
-        );
-        edit_field_and_sync(
-            table_ptr,
-            header_len,
-            handle,
-            type3.asset_tag,
-            &chassis_asset_tag,
-        );
+        edit_field_and_sync(&table, handle, type3.serial_number, &chassis_serial);
+        edit_field_and_sync(&table, handle, type3.asset_tag, &chassis_asset_tag);
     }
 
     true
@@ -363,35 +321,16 @@ pub unsafe fn patch_type4_at(
             continue;
         };
 
-        let table_ptr = table.ptr.raw as *mut u8;
         let header_len = table.header_length();
         let handle = table.handle();
 
         unsafe {
-            edit_field_and_sync(
-                table_ptr,
-                header_len,
-                handle,
-                type4.serial_number,
-                &processor_serial,
-            );
+            edit_field_and_sync(&table, handle, type4.serial_number, &processor_serial);
             if header_len >= 0x22 {
-                edit_field_and_sync(
-                    table_ptr,
-                    header_len,
-                    handle,
-                    type4.asset_tag,
-                    &chassis_asset_tag,
-                );
+                edit_field_and_sync(&table, handle, type4.asset_tag, &chassis_asset_tag);
             }
             if header_len >= 0x23 {
-                edit_field_and_sync(
-                    table_ptr,
-                    header_len,
-                    handle,
-                    type4.part_number,
-                    &processor_serial,
-                );
+                edit_field_and_sync(&table, handle, type4.part_number, &processor_serial);
             }
         }
         patched_count += 1;
@@ -435,7 +374,13 @@ pub unsafe fn patch_type11_at(
     for idx in 1..=count.min(16) {
         let mut orig_u16 = [0u16; 64];
         unsafe {
-            smbios::read_smbios_string(table_ptr, header_len, idx, &mut orig_u16);
+            smbios::read_smbios_string(
+                table_ptr,
+                header_len,
+                idx,
+                &mut orig_u16,
+                table.structure_length(),
+            );
         }
         if orig_u16[0] == 0 || utils::is_placeholder(&orig_u16) {
             continue;
@@ -467,7 +412,13 @@ pub unsafe fn patch_type11_at(
 
         if len > 0 {
             unsafe {
-                smbios::edit_string(table_ptr, header_len, idx, &new_ascii[..len]);
+                smbios::edit_string(
+                    table_ptr,
+                    header_len,
+                    idx,
+                    &new_ascii[..len],
+                    table.structure_length(),
+                );
             }
         }
     }
@@ -525,6 +476,7 @@ pub unsafe fn patch_type17_at(
                     header_len,
                     type17.serial_number,
                     &mut orig_ram_serial,
+                    table.structure_length(),
                 );
             }
             if orig_ram_serial[0] != 0 {
@@ -536,13 +488,7 @@ pub unsafe fn patch_type17_at(
                     slot_idx as u32,
                 );
                 unsafe {
-                    edit_field_and_sync(
-                        table_ptr,
-                        header_len,
-                        handle,
-                        type17.serial_number,
-                        &new_ram_serial,
-                    );
+                    edit_field_and_sync(&table, handle, type17.serial_number, &new_ram_serial);
                 }
             }
         }
@@ -556,6 +502,7 @@ pub unsafe fn patch_type17_at(
                     header_len,
                     type17.asset_tag,
                     &mut orig_asset,
+                    table.structure_length(),
                 );
             }
             if orig_asset[0] != 0 && !utils::is_placeholder(&orig_asset) {
@@ -567,13 +514,7 @@ pub unsafe fn patch_type17_at(
                     slot_idx as u32,
                 );
                 unsafe {
-                    edit_field_and_sync(
-                        table_ptr,
-                        header_len,
-                        handle,
-                        type17.asset_tag,
-                        &new_asset,
-                    );
+                    edit_field_and_sync(&table, handle, type17.asset_tag, &new_asset);
                 }
             }
         }
@@ -626,6 +567,7 @@ pub unsafe fn patch_type22_at(
                     header_len,
                     type22.serial_number,
                     &mut orig_bat_serial,
+                    table.structure_length(),
                 );
             }
             if orig_bat_serial[0] != 0 {
@@ -637,13 +579,7 @@ pub unsafe fn patch_type22_at(
                     bat_idx as u32,
                 );
                 unsafe {
-                    edit_field_and_sync(
-                        table_ptr,
-                        header_len,
-                        handle,
-                        type22.serial_number,
-                        &new_bat_serial,
-                    );
+                    edit_field_and_sync(&table, handle, type22.serial_number, &new_bat_serial);
                 }
             }
         }
@@ -705,6 +641,7 @@ pub unsafe fn patch_type39_at(
                     header_len,
                     type39.serial_number,
                     &mut orig_psu_serial,
+                    table.structure_length(),
                 );
             }
             if orig_psu_serial[0] != 0 {
@@ -716,13 +653,7 @@ pub unsafe fn patch_type39_at(
                     psu_idx as u32,
                 );
                 unsafe {
-                    edit_field_and_sync(
-                        table_ptr,
-                        header_len,
-                        handle,
-                        type39.serial_number,
-                        &new_psu_serial,
-                    );
+                    edit_field_and_sync(&table, handle, type39.serial_number, &new_psu_serial);
                 }
             }
         }
@@ -730,13 +661,7 @@ pub unsafe fn patch_type39_at(
         if type39.asset_tag_number != 0 {
             let chassis_asset = config.chassis_asset_tag;
             unsafe {
-                edit_field_and_sync(
-                    table_ptr,
-                    header_len,
-                    handle,
-                    type39.asset_tag_number,
-                    &chassis_asset,
-                );
+                edit_field_and_sync(&table, handle, type39.asset_tag_number, &chassis_asset);
             }
         }
 
@@ -809,18 +734,26 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
             let tbl_ptr = table.ptr.raw;
             let hdr_len = table.header_length();
             unsafe {
-                smbios::read_smbios_string(tbl_ptr, hdr_len, type0.vendor, &mut orig.bios_vendor);
+                smbios::read_smbios_string(
+                    tbl_ptr,
+                    hdr_len,
+                    type0.vendor,
+                    &mut orig.bios_vendor,
+                    table.structure_length(),
+                );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type0.bios_version,
                     &mut orig.bios_version,
+                    table.structure_length(),
                 );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type0.bios_release_date,
                     &mut orig.bios_date,
+                    table.structure_length(),
                 );
             }
         }
@@ -839,18 +772,21 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                     hdr_len,
                     type1.manufacturer,
                     &mut orig.system_manufacturer,
+                    table.structure_length(),
                 );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type1.product_name,
                     &mut orig.system_product,
+                    table.structure_length(),
                 );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type1.serial_number,
                     &mut orig.system_serial,
+                    table.structure_length(),
                 );
                 if hdr_len >= 0x1A {
                     smbios::read_smbios_string(
@@ -858,6 +794,7 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                         hdr_len,
                         type1.sku_number,
                         &mut orig.system_sku,
+                        table.structure_length(),
                     );
                 }
             }
@@ -875,18 +812,21 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                     hdr_len,
                     type2.manufacturer,
                     &mut orig.baseboard_manufacturer,
+                    table.structure_length(),
                 );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type2.product_name,
                     &mut orig.baseboard_model,
+                    table.structure_length(),
                 );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type2.serial_number,
                     &mut orig.baseboard_serial,
+                    table.structure_length(),
                 );
                 if hdr_len >= 0x09 {
                     smbios::read_smbios_string(
@@ -894,6 +834,7 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                         hdr_len,
                         type2.asset_tag,
                         &mut orig.baseboard_asset_tag,
+                        table.structure_length(),
                     );
                 }
             }
@@ -911,12 +852,14 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                     hdr_len,
                     type3.serial_number,
                     &mut orig.chassis_serial,
+                    table.structure_length(),
                 );
                 smbios::read_smbios_string(
                     tbl_ptr,
                     hdr_len,
                     type3.asset_tag,
                     &mut orig.chassis_asset_tag,
+                    table.structure_length(),
                 );
             }
         }
@@ -933,6 +876,7 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                     hdr_len,
                     type4.serial_number,
                     &mut orig.processor_serial,
+                    table.structure_length(),
                 );
             }
         }
@@ -961,6 +905,7 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                     hdr_len,
                     type17.serial_number,
                     &mut orig.first_ram_serial,
+                    table.structure_length(),
                 );
                 if hdr_len >= 0x1B {
                     smbios::read_smbios_string(
@@ -968,6 +913,7 @@ pub unsafe fn read_originals_info(info: &SmbiosTableInfo) -> OriginalSmbiosData 
                         hdr_len,
                         type17.part_number,
                         &mut orig.first_ram_part,
+                        table.structure_length(),
                     );
                 }
             }

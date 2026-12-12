@@ -49,13 +49,14 @@ const MAX_ATTACHED_FIDOS: usize = 16;
 static mut ATTACHED_FIDOS: [*mut DEVICE_OBJECT; MAX_ATTACHED_FIDOS] =
     [ptr::null_mut(); MAX_ATTACHED_FIDOS];
 static ATTACHED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_IRPS: AtomicUsize = AtomicUsize::new(0);
 static UNLOADING: AtomicBool = AtomicBool::new(false);
 
 // Force MSVC link.exe to emit a non-empty `.reloc` Base Relocation Directory for MmLoadSystemImage
 #[used]
-static RELOC_ANCHOR: unsafe extern "system" fn(*mut DRIVER_OBJECT, *const UNICODE_STRING) -> NTSTATUS =
-    DriverEntry;
+static RELOC_ANCHOR: unsafe extern "system" fn(
+    *mut DRIVER_OBJECT,
+    *const UNICODE_STRING,
+) -> NTSTATUS = DriverEntry;
 
 // ─── WDM Constants & NTSTATUS ──────────────────────────────────────────────
 
@@ -333,6 +334,16 @@ unsafe extern "system" {
         AttachedToDeviceObject: *mut *mut DEVICE_OBJECT,
     ) -> NTSTATUS;
 
+    fn IoSetCompletionRoutineEx(
+        DeviceObject: *mut DEVICE_OBJECT,
+        Irp: *mut IRP,
+        CompletionRoutine: PIO_COMPLETION_ROUTINE,
+        Context: *mut c_void,
+        InvokeOnSuccess: u8,
+        InvokeOnError: u8,
+        InvokeOnCancel: u8,
+    ) -> NTSTATUS;
+
     fn IofCallDriver(DeviceObject: *mut DEVICE_OBJECT, Irp: *mut IRP) -> NTSTATUS;
     fn IofCompleteRequest(Irp: *mut IRP, PriorityBoost: i8);
     fn PoCallDriver(DeviceObject: *mut DEVICE_OBJECT, Irp: *mut IRP) -> NTSTATUS;
@@ -436,20 +447,6 @@ unsafe fn io_copy_current_irp_stack_location_to_next(irp: *mut IRP) {
     }
 }
 
-#[inline(always)]
-unsafe fn io_set_completion_routine(
-    irp: *mut IRP,
-    routine: PIO_COMPLETION_ROUTINE,
-    context: *mut c_void,
-) {
-    unsafe {
-        let next_sp = io_get_next_irp_stack_location(irp);
-        (*next_sp).CompletionRoutine = routine;
-        (*next_sp).Context = context;
-        (*next_sp).Control = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
-    }
-}
-
 // ─── Profile Loading (UEFI NVRAM + ESP `\EFI\SmbiosSpoofer\uuid.dat`) ──────
 
 fn parse_v9_config_bytes(raw: &[u8]) -> bool {
@@ -510,8 +507,18 @@ unsafe fn load_spoof_config_from_uefi_or_esp() {
 
     // 1. Try UEFI Runtime Variable `SmbiosSpoof`
     const VAR_NAME_UTF16: [u16; 12] = [
-        b'S' as u16, b'm' as u16, b'b' as u16, b'i' as u16, b'o' as u16, b's' as u16,
-        b'S' as u16, b'p' as u16, b'o' as u16, b'o' as u16, b'f' as u16, 0,
+        b'S' as u16,
+        b'm' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        b's' as u16,
+        b'S' as u16,
+        b'p' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b'f' as u16,
+        0,
     ];
     let var_ustr = UNICODE_STRING {
         Length: 22,
@@ -535,16 +542,58 @@ unsafe fn load_spoof_config_from_uefi_or_esp() {
 
     // 2. Fallback: Try reading `\Device\HarddiskVolume1..8\EFI\SmbiosSpoofer\uuid.dat`
     let mut path_utf16: [u16; 52] = [
-        b'\\' as u16, b'D' as u16, b'e' as u16, b'v' as u16, b'i' as u16, b'c' as u16,
-        b'e' as u16, b'\\' as u16, b'H' as u16, b'a' as u16, b'r' as u16, b'd' as u16,
-        b'd' as u16, b'i' as u16, b's' as u16, b'k' as u16, b'V' as u16, b'o' as u16,
-        b'l' as u16, b'u' as u16, b'm' as u16, b'e' as u16,
+        b'\\' as u16,
+        b'D' as u16,
+        b'e' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'\\' as u16,
+        b'H' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'd' as u16,
+        b'd' as u16,
+        b'i' as u16,
+        b's' as u16,
+        b'k' as u16,
+        b'V' as u16,
+        b'o' as u16,
+        b'l' as u16,
+        b'u' as u16,
+        b'm' as u16,
+        b'e' as u16,
         b'1' as u16, // index 22: Volume digit ('1'..'8')
-        b'\\' as u16, b'E' as u16, b'F' as u16, b'I' as u16, b'\\' as u16, b'S' as u16,
-        b'm' as u16, b'b' as u16, b'i' as u16, b'o' as u16, b's' as u16, b'S' as u16,
-        b'p' as u16, b'o' as u16, b'o' as u16, b'f' as u16, b'e' as u16, b'r' as u16,
-        b'\\' as u16, b'u' as u16, b'u' as u16, b'i' as u16, b'd' as u16, b'.' as u16,
-        b'd' as u16, b'a' as u16, b't' as u16, 0, 0,
+        b'\\' as u16,
+        b'E' as u16,
+        b'F' as u16,
+        b'I' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'm' as u16,
+        b'b' as u16,
+        b'i' as u16,
+        b'o' as u16,
+        b's' as u16,
+        b'S' as u16,
+        b'p' as u16,
+        b'o' as u16,
+        b'o' as u16,
+        b'f' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'\\' as u16,
+        b'u' as u16,
+        b'u' as u16,
+        b'i' as u16,
+        b'd' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'a' as u16,
+        b't' as u16,
+        0,
+        0,
     ];
 
     for vol_digit in b'1'..=b'8' {
@@ -726,8 +775,19 @@ unsafe fn sync_devicemap_scsi_registry() {
     }
 
     const VAL_SERIAL_UTF16: [u16; 13] = [
-        b'S' as u16, b'e' as u16, b'r' as u16, b'i' as u16, b'a' as u16, b'l' as u16,
-        b'N' as u16, b'u' as u16, b'm' as u16, b'b' as u16, b'e' as u16, b'r' as u16, 0,
+        b'S' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b'a' as u16,
+        b'l' as u16,
+        b'N' as u16,
+        b'u' as u16,
+        b'm' as u16,
+        b'b' as u16,
+        b'e' as u16,
+        b'r' as u16,
+        0,
     ];
     let val_ustr = UNICODE_STRING {
         Length: 12 * 2,
@@ -1030,33 +1090,12 @@ unsafe extern "system" fn on_ioctl_complete(
                     }
                 }
                 let seed = SPOOFED_DISK_SEED.load(Ordering::Relaxed);
-                let has_orig = HAS_ORIG_SERIAL.load(Ordering::Acquire);
-                let orig = ORIG_DISK_SERIAL;
-                let mut legacy_zero = serial;
-                for slot in legacy_zero.iter_mut().rev() {
-                    if *slot != b' ' {
-                        *slot = b'0';
-                        break;
-                    }
-                }
 
                 // 1. Patch `SystemBuffer` (`METHOD_BUFFERED`)
                 let sys_buf = (*irp).SystemBuffer as *mut u8;
                 if !sys_buf.is_null() {
                     let slice = core::slice::from_raw_parts_mut(sys_buf, valid_len);
                     let _ = win_disk_patch::patch_ioctl_output_by_tag(tag, slice, &serial, seed);
-                    if has_orig {
-                        let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
-                            slice, &orig, &serial,
-                        );
-                    }
-                    if legacy_zero != serial {
-                        let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
-                            slice,
-                            &legacy_zero,
-                            &serial,
-                        );
-                    }
                 }
 
                 // 2. Patch `MdlAddress->MappedSystemVa` if mapped in NonPaged system space (`METHOD_OUT_DIRECT`)
@@ -1072,23 +1111,10 @@ unsafe extern "system" fn on_ioctl_complete(
                         core::slice::from_raw_parts_mut((*mdl).MappedSystemVa as *mut u8, mdl_len);
                     let _ =
                         win_disk_patch::patch_ioctl_output_by_tag(tag, mdl_slice, &serial, seed);
-                    if has_orig {
-                        let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
-                            mdl_slice, &orig, &serial,
-                        );
-                    }
-                    if legacy_zero != serial {
-                        let _ = win_disk_patch::patch_buffer_occurrences_ascii_and_utf16(
-                            mdl_slice,
-                            &legacy_zero,
-                            &serial,
-                        );
-                    }
                 }
             }
         }
 
-        ACTIVE_IRPS.fetch_sub(1, Ordering::AcqRel);
         STATUS_SUCCESS
     }
 }
@@ -1123,12 +1149,25 @@ unsafe extern "system" fn dispatch_device_control(
 
             let tag = win_disk_patch::classify_ioctl_request(ioctl, input_slice);
             if tag != win_disk_patch::TAG_NONE && out_len > 0 {
-                ACTIVE_IRPS.fetch_add(1, Ordering::AcqRel);
                 let packed_ctx = ((disk_idx << 40)
                     | ((tag as usize) << 32)
                     | (out_len & 0xFFFF_FFFF)) as *mut c_void;
                 io_copy_current_irp_stack_location_to_next(irp);
-                io_set_completion_routine(irp, Some(on_ioctl_complete), packed_ctx);
+                let registration_status = IoSetCompletionRoutineEx(
+                    device_object,
+                    irp,
+                    Some(on_ioctl_complete),
+                    packed_ctx,
+                    1,
+                    1,
+                    1,
+                );
+                if registration_status < 0 {
+                    (*irp).IoStatus.Status = registration_status;
+                    (*irp).IoStatus.Information = 0;
+                    IofCompleteRequest(irp, 0);
+                    return registration_status;
+                }
                 return IofCallDriver(lower_device, irp);
             }
         }
@@ -1187,13 +1226,6 @@ unsafe extern "system" fn driver_unload(_driver_object: *mut DRIVER_OBJECT) {
                     IoDetachDevice((*ext).lower_device);
                 }
             }
-        }
-
-        // Wait for any in-flight completion routines to drain
-        let mut spins = 0usize;
-        while ACTIVE_IRPS.load(Ordering::Acquire) > 0 && spins < 50_000_000 {
-            core::hint::spin_loop();
-            spins += 1;
         }
 
         for i in 0..count {
@@ -1284,11 +1316,26 @@ unsafe fn attach_single_device_path(
 unsafe fn attach_all_storage_targets(driver_object: *mut DRIVER_OBJECT) {
     // 1. `\Device\Harddisk0\DR0` .. `\Device\Harddisk7\DR7` (PhysicalDrive0..7)
     let mut hd_path: [u16; 22] = [
-        b'\\' as u16, b'D' as u16, b'e' as u16, b'v' as u16, b'i' as u16, b'c' as u16,
-        b'e' as u16, b'\\' as u16, b'H' as u16, b'a' as u16, b'r' as u16, b'd' as u16,
-        b'd' as u16, b'i' as u16, b's' as u16, b'k' as u16,
+        b'\\' as u16,
+        b'D' as u16,
+        b'e' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'\\' as u16,
+        b'H' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'd' as u16,
+        b'd' as u16,
+        b'i' as u16,
+        b's' as u16,
+        b'k' as u16,
         b'0' as u16, // index 16
-        b'\\' as u16, b'D' as u16, b'R' as u16,
+        b'\\' as u16,
+        b'D' as u16,
+        b'R' as u16,
         b'0' as u16, // index 20
         0,
     ];
@@ -1309,9 +1356,22 @@ unsafe fn attach_all_storage_targets(driver_object: *mut DRIVER_OBJECT) {
 
     // 2. `\Device\RaidPort0` .. `\Device\RaidPort3` (Scsi0:..Scsi3:)
     let mut rp_path: [u16; 18] = [
-        b'\\' as u16, b'D' as u16, b'e' as u16, b'v' as u16, b'i' as u16, b'c' as u16,
-        b'e' as u16, b'\\' as u16, b'R' as u16, b'a' as u16, b'i' as u16, b'd' as u16,
-        b'P' as u16, b'o' as u16, b'r' as u16, b't' as u16,
+        b'\\' as u16,
+        b'D' as u16,
+        b'e' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'\\' as u16,
+        b'R' as u16,
+        b'a' as u16,
+        b'i' as u16,
+        b'd' as u16,
+        b'P' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b't' as u16,
         b'0' as u16, // index 16
         0,
     ];
@@ -1330,9 +1390,24 @@ unsafe fn attach_all_storage_targets(driver_object: *mut DRIVER_OBJECT) {
 
     // 3. `\Device\Spaceport` (Storage Spaces control device backing `Get-PhysicalDisk`)
     const SPACEPORT_PATH: [u16; 18] = [
-        b'\\' as u16, b'D' as u16, b'e' as u16, b'v' as u16, b'i' as u16, b'c' as u16,
-        b'e' as u16, b'\\' as u16, b'S' as u16, b'p' as u16, b'a' as u16, b'c' as u16,
-        b'e' as u16, b'p' as u16, b'o' as u16, b'r' as u16, b't' as u16, 0,
+        b'\\' as u16,
+        b'D' as u16,
+        b'e' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'\\' as u16,
+        b'S' as u16,
+        b'p' as u16,
+        b'a' as u16,
+        b'c' as u16,
+        b'e' as u16,
+        b'p' as u16,
+        b'o' as u16,
+        b'r' as u16,
+        b't' as u16,
+        0,
     ];
     let sp_ustr = UNICODE_STRING {
         Length: 17 * 2,

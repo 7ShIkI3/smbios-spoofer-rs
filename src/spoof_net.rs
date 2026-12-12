@@ -8,18 +8,18 @@
 //! 2. **SNP `StationAddress()` + Patch direct de `SimpleNetworkMode` en RAM** :
 //!    - Appelle `snp.station_address(false, Some(&efi_mac))` sans éteindre l'interface (`shutdown()`
 //!      réinitialiserait l'adresse sur de nombreux firmwares UNDI).
-//!    - Écrase également en place `mode.current_address` et `mode.permanent_address` dans la
-//!      structure `SimpleNetworkMode` en mémoire DXE.
-//! 3. **Nettoyage / remplacement des variables NVRAM MAC connues** (`NetworkMacAddress`, `MacAddress`, etc.).
+//!    - Met à jour `mode.current_address` uniquement après confirmation de `StationAddress()`.
+//! 3. **Remplacement des variables NVRAM MAC strictement identifiées** (`NetworkMacAddress`, `MacAddress`, etc.),
+//!    en préservant leurs attributs et sans toucher à l'`AssetTag` du firmware.
 
 use crate::persistence::SpoofConfig;
 
 #[cfg(target_os = "uefi")]
-use uefi::Identify;
+use uefi::proto::network::snp::{NetworkMode, NetworkState, SimpleNetwork};
 #[cfg(target_os = "uefi")]
 use uefi::proto::network::EfiMacAddr;
 #[cfg(target_os = "uefi")]
-use uefi::proto::network::snp::{NetworkMode, NetworkState, SimpleNetwork};
+use uefi::Identify;
 
 #[cfg(target_os = "uefi")]
 static mut CACHED_ORIG_MAC: [u8; 6] = [0u8; 6];
@@ -38,9 +38,9 @@ pub fn read_original_mac(out_mac: &mut [u8; 6]) -> bool {
         }
     }
 
-    let Ok(handles) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::ByProtocol(
-        &SimpleNetwork::GUID,
-    )) else {
+    let Ok(handles) =
+        uefi::boot::locate_handle_buffer(uefi::boot::SearchType::ByProtocol(&SimpleNetwork::GUID))
+    else {
         return false;
     };
 
@@ -78,8 +78,8 @@ pub fn read_original_mac(_out_mac: &mut [u8; 6]) -> bool {
     false
 }
 
-/// Spoofe l'adresse MAC via le protocole UEFI `SimpleNetwork` (SNP) et patche la structure
-/// `SimpleNetworkMode` (`current_address` et `permanent_address`) directement en RAM.
+/// Spoofe l'adresse MAC via le protocole UEFI `SimpleNetwork` (SNP) et synchronise
+/// `SimpleNetworkMode.current_address` après confirmation du firmware.
 ///
 /// # Safety
 /// Manipule les pointeurs de protocole SNP en mémoire DXE.
@@ -90,9 +90,9 @@ pub unsafe fn spoof_mac_via_snp(config: &SpoofConfig) -> u32 {
         return 0;
     }
 
-    let Ok(handles) = uefi::boot::locate_handle_buffer(uefi::boot::SearchType::ByProtocol(
-        &SimpleNetwork::GUID,
-    )) else {
+    let Ok(handles) =
+        uefi::boot::locate_handle_buffer(uefi::boot::SearchType::ByProtocol(&SimpleNetwork::GUID))
+    else {
         return 0;
     };
 
@@ -122,17 +122,14 @@ pub unsafe fn spoof_mac_via_snp(config: &SpoofConfig) -> u32 {
 
         let station_ok = snp.station_address(false, Some(&efi_mac)).is_ok();
 
-        // Patcher également `current_address` et `permanent_address` dans `NetworkMode` en RAM
-        // (et ne PAS appeler `snp.shutdown()` pour conserver l'état programmé dans le contrôleur UNDI).
-        let mode_ptr = snp.mode() as *const NetworkMode as *mut NetworkMode;
-        if !mode_ptr.is_null() {
-            unsafe {
-                (*mode_ptr).current_address = efi_mac;
-                (*mode_ptr).permanent_address = efi_mac;
+        if station_ok {
+            // Ne jamais réécrire l'adresse permanente ni masquer un échec de StationAddress().
+            let mode_ptr = snp.mode() as *const NetworkMode as *mut NetworkMode;
+            if !mode_ptr.is_null() {
+                unsafe {
+                    (*mode_ptr).current_address = efi_mac;
+                }
             }
-        }
-
-        if station_ok || !mode_ptr.is_null() {
             count += 1;
         }
     }
@@ -152,8 +149,6 @@ const VAR_NET_MAC: &uefi::CStr16 = uefi::cstr16!("NetworkMacAddress");
 const VAR_MAC_ADDR: &uefi::CStr16 = uefi::cstr16!("MacAddress");
 #[cfg(target_os = "uefi")]
 const VAR_SYS_MAC: &uefi::CStr16 = uefi::cstr16!("SystemMacAddress");
-#[cfg(target_os = "uefi")]
-const VAR_ASSET_TAG: &uefi::CStr16 = uefi::cstr16!("AssetTag");
 
 /// GUID pour les variables réseau globales EDK2.
 #[cfg(target_os = "uefi")]
@@ -164,17 +159,6 @@ const NETWORK_GUID: uefi::Guid = uefi::Guid::new(
     0x8E,
     0x31,
     [0x3C, 0x28, 0xCA, 0x4F, 0xB1, 0x6B],
-);
-
-/// GUID vendor Dell pour AssetTag / MAC.
-#[cfg(target_os = "uefi")]
-const DELL_GUID: uefi::Guid = uefi::Guid::new(
-    [0x16, 0x84, 0x1B, 0xDE],
-    [0x5D, 0x89],
-    [0x43, 0x4D],
-    0x92,
-    0x79,
-    [0x8A, 0xA2, 0x2F, 0xEE, 0x48, 0x46],
 );
 
 /// Cherche et écrase les variables NVRAM contenant potentiellement des adresses MAC.
@@ -190,26 +174,22 @@ pub unsafe fn spoof_nvram_mac_addresses(config: &SpoofConfig) -> u32 {
 
     let mut count: u32 = 0;
     let vendor_nvram = uefi::runtime::VariableVendor(NETWORK_GUID);
-    let vendor_dell = uefi::runtime::VariableVendor(DELL_GUID);
     let vendor_global = uefi::runtime::VariableVendor::GLOBAL_VARIABLE;
 
     let candidates: &[(&uefi::CStr16, &uefi::runtime::VariableVendor)] = &[
         (VAR_NET_MAC, &vendor_nvram),
         (VAR_MAC_ADDR, &vendor_nvram),
         (VAR_SYS_MAC, &vendor_global),
-        (VAR_ASSET_TAG, &vendor_dell),
     ];
-
-    let attrs = uefi::runtime::VariableAttributes::BOOTSERVICE_ACCESS
-        | uefi::runtime::VariableAttributes::NON_VOLATILE;
 
     for &(var_name, vendor) in candidates {
         let mut data_buf = [0u8; 64];
-        if uefi::runtime::get_variable(var_name, vendor, &mut data_buf).is_ok()
-            && is_likely_mac_address(&data_buf)
-            && uefi::runtime::set_variable(var_name, vendor, attrs, &mac_local).is_ok()
-        {
-            count += 1;
+        if let Ok((data, attrs)) = uefi::runtime::get_variable(var_name, vendor, &mut data_buf) {
+            if is_exact_mac_variable(data)
+                && uefi::runtime::set_variable(var_name, vendor, attrs, &mac_local).is_ok()
+            {
+                count += 1;
+            }
         }
     }
 
@@ -219,6 +199,11 @@ pub unsafe fn spoof_nvram_mac_addresses(config: &SpoofConfig) -> u32 {
 #[cfg(not(target_os = "uefi"))]
 pub unsafe fn spoof_nvram_mac_addresses(_config: &SpoofConfig) -> u32 {
     0
+}
+
+/// N'accepte qu'une variable NVRAM contenant exactement une MAC, jamais un tag ou une chaîne.
+pub fn is_exact_mac_variable(data: &[u8]) -> bool {
+    data.len() == 6 && is_likely_mac_address(data)
 }
 
 /// Vérifie si un buffer de données ressemble à une adresse MAC unicast valide.
@@ -244,8 +229,23 @@ mod tests {
     #[test]
     fn test_is_likely_mac_address_validation() {
         assert!(!is_likely_mac_address(&[0, 0, 0, 0, 0, 0]));
-        assert!(!is_likely_mac_address(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
-        assert!(!is_likely_mac_address(&[0x03, 0x11, 0x22, 0x33, 0x44, 0x55])); // multicast
+        assert!(!is_likely_mac_address(&[
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+        ]));
+        assert!(!is_likely_mac_address(&[
+            0x03, 0x11, 0x22, 0x33, 0x44, 0x55
+        ])); // multicast
         assert!(is_likely_mac_address(&[0x02, 0xA4, 0x7C, 0x91, 0xE8, 0x3B])); // locally administered unicast
+    }
+
+    #[test]
+    fn test_nvram_mac_requires_exact_six_byte_payload() {
+        let mac = [0x02, 0xA4, 0x7C, 0x91, 0xE8, 0x3B];
+        assert!(is_exact_mac_variable(&mac));
+        assert!(!is_exact_mac_variable(&mac[..5]));
+        assert!(!is_exact_mac_variable(b"ASSET-TAG"));
+        assert!(!is_exact_mac_variable(&[
+            0x02, 0xA4, 0x7C, 0x91, 0xE8, 0x3B, 0, 0
+        ]));
     }
 }
