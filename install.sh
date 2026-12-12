@@ -7,6 +7,7 @@
 #    ./install.sh --headless         # Build en mode headless + install
 #    ./install.sh --spoof-mac        # Build avec spoof MAC + install
 #    ./install.sh --status           # Vérifier l'état SMBIOS actuel
+#    ./install.sh --discover        # Inventaire Windows en lecture seule
 #    ./install.sh --build-only       # Compile + tests uniquement
 #    ./install.sh --install-only     # Installe le .efi déjà compilé
 #    ./install.sh --uninstall        # Supprime l'entrée UEFI et nettoie l'ESP
@@ -28,13 +29,18 @@ case "$(uname -s)" in
                 --spoof-mac)     PS_ARGS+=("-SpoofMac") ;;
                 --skip-tests)    PS_ARGS+=("-SkipTests") ;;
                 --status)        MODE="status" ;;
+                --discover)      MODE="discover" ;;
                 --build-only)    MODE="build-only" ;;
                 --install-only)  MODE="install-only" ;;
                 --reset-profile) MODE="reset-profile" ;;
                 --uninstall)     MODE="uninstall" ;;
                 --help|-h)
-                    echo "Usage: ./install.sh [--headless] [--spoof-mac] [--status|--build-only|--install-only|--reset-profile|--uninstall]"
+                    echo "Usage: ./install.sh [--headless] [--spoof-mac] [--status|--discover|--build-only|--install-only|--reset-profile|--uninstall]"
                     exit 0
+                    ;;
+                *)
+                    echo "Option inconnue: $arg" >&2
+                    exit 2
                     ;;
             esac
         done
@@ -69,16 +75,29 @@ for arg in "$@"; do
         --install-only)  MODE="install-only" ;;
         --uninstall)     MODE="uninstall" ;;
         --status)        MODE="status" ;;
+        --discover)    MODE="discover" ;;
         --help|-h)
-            echo "Usage: ./install.sh [--headless] [--spoof-mac] [--status|--build-only|--install-only|--uninstall]"
+            echo "Usage: ./install.sh [--headless] [--spoof-mac] [--status|--discover|--build-only|--install-only|--uninstall]"
             exit 0
             ;;
         *) err "Option inconnue: $arg" ;;
     esac
 done
 
+if [ "$MODE" = "discover" ]; then
+    echo "Le mode discover nécessite Windows dans cette version" >&2
+    exit 2
+fi
+
 do_build() {
     command -v cargo >/dev/null 2>&1 || err "Rust/cargo non trouvé. Installez via https://rustup.rs"
+    command -v rustc >/dev/null 2>&1 || err "Rust/rustc non trouvé. Installez via https://rustup.rs"
+
+    HOST_TARGET="$(rustc -vV | awk '/^host:/ {print $2}')"
+    [ -n "$HOST_TARGET" ] || err "Impossible de détecter la cible Rust hôte."
+    info "Exécution des tests hôtes ($HOST_TARGET)..."
+    cargo test --target "$HOST_TARGET"
+
     if ! rustup target list --installed | grep -q "x86_64-unknown-uefi"; then
         info "Ajout de la cible x86_64-unknown-uefi..."
         rustup target add x86_64-unknown-uefi
@@ -103,34 +122,37 @@ do_build() {
 }
 
 find_linux_esp() {
-    for candidate in /boot/efi /efi /boot; do
-        if [ -d "$candidate/EFI" ]; then
+    local candidates=()
+    if [ -n "${SMBIOS_ESP_MOUNT:-}" ]; then
+        candidates+=("$SMBIOS_ESP_MOUNT")
+    fi
+    candidates+=(/boot/efi /efi /boot)
+
+    command -v findmnt >/dev/null 2>&1 || err "findmnt est requis pour valider la partition EFI."
+    for candidate in "${candidates[@]}"; do
+        if [ -d "$candidate/EFI" ] && [ "$(findmnt -rn -M "$candidate" -o FSTYPE 2>/dev/null)" = "vfat" ]; then
             echo "$candidate"
             return 0
         fi
     done
-    err "Partition EFI non trouvée (/boot/efi ou /efi)."
+    err "Partition EFI vfat montée non trouvée (/boot/efi, /efi ou /boot)."
 }
 
 do_install_linux() {
     [ -f "$EFI_BINARY" ] || err "Binaire $EFI_BINARY introuvable."
+    command -v efibootmgr >/dev/null 2>&1 || err "efibootmgr est requis pour créer l'entrée de démarrage."
     ESP_MNT="$(find_linux_esp)"
+    ESP_DEV="$(findmnt -rn -M "$ESP_MNT" -o SOURCE)"
+    DISK_DEV="$(lsblk -no pkname "$ESP_DEV" 2>/dev/null | head -1)"
+    PART_NUM="$(lsblk -no PARTN "$ESP_DEV" 2>/dev/null | head -1)"
+    [ -n "$DISK_DEV" ] || err "Impossible d'identifier le disque parent de $ESP_DEV."
+    [[ "$PART_NUM" =~ ^[0-9]+$ ]] || err "Impossible d'identifier le numéro de partition de $ESP_DEV."
+
+    info "Enregistrement de l'entrée UEFI via efibootmgr sur /dev/$DISK_DEV (part $PART_NUM)..."
     sudo mkdir -p "$ESP_MNT/EFI/SmbiosSpoofer"
     sudo cp -f "$EFI_BINARY" "$ESP_MNT/EFI/SmbiosSpoofer/smbios-spoofer.efi"
-    ok "Copié vers $ESP_MNT/EFI/SmbiosSpoofer/smbios-spoofer.efi"
-
-    if command -v efibootmgr >/dev/null 2>&1; then
-        ESP_DEV=$(df "$ESP_MNT" | tail -1 | awk '{print $1}')
-        DISK_DEV=$(lsblk -no pkname "$ESP_DEV" 2>/dev/null | head -1)
-        PART_NUM=$(cat "/sys/class/block/$(basename "$ESP_DEV")/partition" 2>/dev/null || echo "1")
-        if [ -n "$DISK_DEV" ]; then
-            info "Enregistrement de l'entrée UEFI via efibootmgr sur /dev/$DISK_DEV (part $PART_NUM)..."
-            sudo efibootmgr -c -d "/dev/$DISK_DEV" -p "$PART_NUM" -L "EFI SMBIOS Spoofer" -l '\EFI\SmbiosSpoofer\smbios-spoofer.efi' || warn "efibootmgr a retourné un avertissement"
-            ok "Entrée UEFI enregistrée via efibootmgr"
-        fi
-    else
-        warn "efibootmgr non installé : ajoutez manuellement \\EFI\\SmbiosSpoofer\\smbios-spoofer.efi dans votre BIOS."
-    fi
+    sudo efibootmgr -c -d "/dev/$DISK_DEV" -p "$PART_NUM" -L "EFI SMBIOS Spoofer" -l '\EFI\SmbiosSpoofer\smbios-spoofer.efi' || err "efibootmgr n'a pas pu créer l'entrée UEFI."
+    ok "Binaire copié et entrée UEFI enregistrée via efibootmgr"
 }
 
 case "$MODE" in
@@ -149,7 +171,16 @@ case "$MODE" in
         ;;
     uninstall)
         ESP_MNT="$(find_linux_esp)"
-        sudo rm -rf "$ESP_MNT/EFI/SmbiosSpoofer"
-        ok "Supprimé : $ESP_MNT/EFI/SmbiosSpoofer"
+        if command -v efibootmgr >/dev/null 2>&1; then
+            while IFS= read -r boot_id; do
+                [ -n "$boot_id" ] || continue
+                sudo efibootmgr -b "$boot_id" -B || err "Impossible de supprimer l'entrée UEFI $boot_id."
+            done < <(efibootmgr | awk '/^Boot[0-9A-Fa-f]+\*?[[:space:]]+EFI SMBIOS Spoofer([[:space:]]|$)/ {sub(/^Boot/, "", $1); sub(/\*/, "", $1); print $1}')
+        else
+            err "efibootmgr est requis pour supprimer proprement l'entrée UEFI."
+        fi
+        sudo rm -f "$ESP_MNT/EFI/SmbiosSpoofer/smbios-spoofer.efi" "$ESP_MNT/EFI/SmbiosSpoofer/uuid.dat"
+        sudo rmdir "$ESP_MNT/EFI/SmbiosSpoofer" 2>/dev/null || true
+        ok "Binaire et entrée UEFI du projet supprimés."
         ;;
 esac
