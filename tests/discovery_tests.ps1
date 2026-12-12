@@ -122,7 +122,7 @@ Assert-True ([System.Collections.StructuralComparisons]::StructuralEqualityCompa
 
 $nvme = New-Object byte[] (48 + 4096)
 [BitConverter]::GetBytes([uint32]48).CopyTo($nvme, 0)
-[BitConverter]::GetBytes([uint32]48).CopyTo($nvme, 4)
+[BitConverter]::GetBytes([uint32]4144).CopyTo($nvme, 4)
 [BitConverter]::GetBytes([uint32]3).CopyTo($nvme, 8)
 [BitConverter]::GetBytes([uint32]1).CopyTo($nvme, 12)
 [BitConverter]::GetBytes([uint32]1).CopyTo($nvme, 16)
@@ -155,6 +155,22 @@ foreach ($case in $descriptorCases) {
     Assert-Equal $case.Format $descriptorObs.observed_format "Descriptor format for property $($case.Id)"
     Assert-Equal "SUPPORTED" $descriptorObs.parser_status "Descriptor parser for property $($case.Id)"
 }
+
+$descriptorCanary = "CANARY-DESCRIPTOR-VARIABLE-DATA-ZX927"
+$descriptorTail = [System.Text.Encoding]::ASCII.GetBytes($descriptorCanary)
+$descriptorWithData = New-Object byte[] (40 + $descriptorTail.Length)
+[BitConverter]::GetBytes([uint32]40).CopyTo($descriptorWithData, 0)
+[BitConverter]::GetBytes([uint32]$descriptorWithData.Length).CopyTo($descriptorWithData, 4)
+$descriptorTail.CopyTo($descriptorWithData, 40)
+$descriptorWithDataObs = Get-ObservedStorageFormat -PropertyId 0 -Buffer $descriptorWithData
+Assert-Equal "STORAGE_DEVICE_DESCRIPTOR" $descriptorWithDataObs.observed_format "Descriptor with appended data must retain its format"
+Assert-Equal "SUPPORTED" $descriptorWithDataObs.parser_status "Size greater than Version must allow appended descriptor data"
+$descriptorWithDataJson = $descriptorWithDataObs | ConvertTo-Json -Depth 6 -Compress
+Assert-True ($descriptorWithDataJson.IndexOf($descriptorCanary, [System.StringComparison]::Ordinal) -lt 0) "Appended descriptor data must not be serialized"
+Assert-True (-not ($descriptorWithDataJson -match "raw_bytes|raw_buffer|RawBytes|RawBuffer")) "Descriptor with data must not expose a raw-buffer property"
+Assert-True ($descriptorWithDataJson.IndexOf([BitConverter]::ToString($descriptorWithData), [System.StringComparison]::Ordinal) -lt 0) "Descriptor with data must not expose hexadecimal raw data"
+Assert-True ($descriptorWithDataJson.IndexOf([Convert]::ToBase64String($descriptorWithData), [System.StringComparison]::Ordinal) -lt 0) "Descriptor with data must not expose Base64 raw data"
+
 $shortDescriptor = Get-ObservedStorageFormat -PropertyId 0 -Buffer (New-Object byte[] 39)
 Assert-Equal "MALFORMED" $shortDescriptor.parser_status "Short descriptor header must be rejected"
 
@@ -217,15 +233,15 @@ $zeroDescriptorObs = Get-ObservedStorageFormat -PropertyId 0 -Buffer $zeroDescri
 Assert-Equal "MALFORMED" $zeroDescriptorObs.parser_status "All-zero non-protocol descriptor must be rejected"
 
 $inconsistentHeader = $nvme.Clone()
-[BitConverter]::GetBytes([uint32]44).CopyTo($inconsistentHeader, 0)
+[BitConverter]::GetBytes([uint32]44).CopyTo($inconsistentHeader, 4)
 $inconsistentHeaderObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $inconsistentHeader
-Assert-Equal "MALFORMED" $inconsistentHeaderObs.parser_status "Inconsistent protocol Version and Size must be rejected"
+Assert-Equal "MALFORMED" $inconsistentHeaderObs.parser_status "Protocol Size smaller than Version must be rejected"
 
 $inconsistentDescriptor = New-Object byte[] 40
 [BitConverter]::GetBytes([uint32]40).CopyTo($inconsistentDescriptor, 0)
 [BitConverter]::GetBytes([uint32]36).CopyTo($inconsistentDescriptor, 4)
 $inconsistentDescriptorObs = Get-ObservedStorageFormat -PropertyId 0 -Buffer $inconsistentDescriptor
-Assert-Equal "MALFORMED" $inconsistentDescriptorObs.parser_status "Inconsistent descriptor Version and Size must be rejected"
+Assert-Equal "MALFORMED" $inconsistentDescriptorObs.parser_status "Descriptor Size smaller than Version must be rejected"
 
 $versionBeyondBuffer = $nvme.Clone()
 [BitConverter]::GetBytes([uint32]($nvme.Length + 1)).CopyTo($versionBeyondBuffer, 0)
@@ -249,6 +265,37 @@ $undersizedHeader = $nvme.Clone()
 $undersizedHeaderObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $undersizedHeader
 Assert-Equal "MALFORMED" $undersizedHeaderObs.parser_status "Descriptor fields below the required structure size must be rejected"
 
+$sizePayloadMismatch = $nvme.Clone()
+[BitConverter]::GetBytes([uint32]4096).CopyTo($sizePayloadMismatch, 4)
+$sizePayloadMismatchObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $sizePayloadMismatch
+Assert-Equal "MALFORMED" $sizePayloadMismatchObs.parser_status "Protocol Size must match dataStart plus payload length"
+
+$sizeBeyondPayload = New-Object byte[] ($nvme.Length + 8)
+$nvme.CopyTo($sizeBeyondPayload, 0)
+[BitConverter]::GetBytes([uint32]($nvme.Length + 1)).CopyTo($sizeBeyondPayload, 4)
+$sizeBeyondPayloadObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $sizeBeyondPayload
+Assert-Equal "MALFORMED" $sizeBeyondPayloadObs.parser_status "Protocol Size exceeding the declared payload bounds must be rejected"
+
+$shortAta = [byte[]]($ata[0..19])
+$shortAtaObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $shortAta
+Assert-Equal "NOT_PROBED" $shortAtaObs.parser_status "Identifiable ATA in a twenty-byte buffer must be NOT_PROBED"
+
+$shortScsi = [byte[]]($scsi[0..19])
+$shortScsiObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $shortScsi
+Assert-Equal "NOT_PROBED" $shortScsiObs.parser_status "Identifiable SCSI in a twenty-byte buffer must be NOT_PROBED"
+
+$shortSmart = [byte[]]($smart[0..19])
+$shortSmartObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $shortSmart
+Assert-Equal "NOT_PROBED" $shortSmartObs.parser_status "Identifiable SMART in a twenty-byte buffer must be NOT_PROBED"
+
+$unclassifiableProtocol = [byte[]]($ata[0..18])
+$unclassifiableProtocolObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $unclassifiableProtocol
+Assert-Equal "MALFORMED" $unclassifiableProtocolObs.parser_status "Nineteen bytes are insufficient to classify a protocol request"
+
+$shortNvmeController = [byte[]]($nvme[0..19])
+$shortNvmeControllerObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $shortNvmeController
+Assert-Equal "MALFORMED" $shortNvmeControllerObs.parser_status "Identified NVMe controller request still requires its full fixed header"
+
 $minimumCases = @(
     @{ Id = 0; Length = 40 }, @{ Id = 2; Length = 12 }, @{ Id = 3; Length = 20 },
     @{ Id = 49; Length = 48 }, @{ Id = 50; Length = 48 }, @{ Id = 56; Length = 12 },
@@ -258,6 +305,11 @@ foreach ($case in $minimumCases) {
     $minimumBuffer = New-Object byte[] ($case.Length - 1)
     [BitConverter]::GetBytes([uint32]($case.Length - 1)).CopyTo($minimumBuffer, 0)
     [BitConverter]::GetBytes([uint32]($case.Length - 1)).CopyTo($minimumBuffer, 4)
+    if ($case.Id -in @(49, 50, 67, 68)) {
+        [BitConverter]::GetBytes([uint32]3).CopyTo($minimumBuffer, 8)
+        [BitConverter]::GetBytes([uint32]1).CopyTo($minimumBuffer, 12)
+        [BitConverter]::GetBytes([uint32]1).CopyTo($minimumBuffer, 16)
+    }
     $minimumObs = Get-ObservedStorageFormat -PropertyId $case.Id -Buffer $minimumBuffer
     Assert-Equal "MALFORMED" $minimumObs.parser_status "Property $($case.Id) must reject a minimum-minus-one buffer"
 }
@@ -311,6 +363,7 @@ $storageCanaryBytes = [System.Text.Encoding]::ASCII.GetBytes($storageCanaryValue
 $storagePrivacy = $nvme.Clone()
 $storageCanaryBytes.CopyTo($storagePrivacy, 48)
 $storagePrivacyObs = Get-ObservedStorageFormat -PropertyId 50 -Buffer $storagePrivacy
+Assert-Equal "SUPPORTED" $storagePrivacyObs.parser_status "NVMe with real appended Identify data must be supported"
 $storagePrivacyJson = $storagePrivacyObs | ConvertTo-Json -Depth 6 -Compress
 for ($i = 0; $i -lt $storageCanaryValues.Count; $i++) {
     Assert-True ($storagePrivacyJson.IndexOf($storageCanaryValues[$i], [System.StringComparison]::Ordinal) -lt 0) "Storage privacy canary $($i + 1) must not leak"

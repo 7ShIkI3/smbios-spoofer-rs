@@ -108,6 +108,23 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
     if (-not $minimum.ContainsKey([int]$PropertyId)) {
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "UNSUPPORTED" -Reason "Property is outside the discovery allowlist" -RawBytes $Buffer
     }
+
+    $isProtocol = $PropertyId -in @(49, 50, 67, 68)
+    if ($isProtocol -and $Buffer -and $Buffer.Length -ge 20) {
+        $protocol = [BitConverter]::ToUInt32($Buffer, 8)
+        $dataType = [BitConverter]::ToUInt32($Buffer, 12)
+        $requestValue = [BitConverter]::ToUInt32($Buffer, 16)
+        $format = "STORAGE_PROTOCOL_DATA_DESCRIPTOR"
+        if ($protocol -eq 3 -and $dataType -eq 1) {
+            $format = $(if ($requestValue -eq 1) { "NVME_IDENTIFY_CONTROLLER" } elseif ($requestValue -eq 0) { "NVME_IDENTIFY_NAMESPACE" } else { "NVME_IDENTIFY_OTHER" })
+        } elseif ($protocol -eq 2 -and $dataType -eq 1) {
+            $format = "ATA_IDENTIFY_DEVICE"
+        }
+        if ($protocol -ne 3 -or $dataType -ne 1 -or $requestValue -ne 1) {
+            return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "NOT_PROBED" -ObservedFormat $format -Reason "Only NVMe Identify Controller is enabled for protocol-specific inspection" -RawBytes $Buffer
+        }
+    }
+
     if (-not $Buffer -or $Buffer.Length -lt $minimum[[int]$PropertyId]) {
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -Reason "Returned buffer is shorter than the required structure header" -RawBytes $Buffer
     }
@@ -117,15 +134,17 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
     $headerReason = ""
     if ($version -eq 0 -or $size -eq 0) {
         $headerReason = "Descriptor Version and Size must be nonzero"
-    } elseif ($version -ne $size) {
-        $headerReason = "Descriptor Version and Size are inconsistent"
     } elseif ($version -lt $minimum[[int]$PropertyId]) {
-        $headerReason = "Descriptor Version and Size are smaller than the required structure"
+        $headerReason = "Descriptor Version is smaller than the required fixed structure"
     } elseif ($version -gt $Buffer.Length) {
-        $headerReason = "Descriptor Version and Size exceed the returned buffer"
+        $headerReason = "Descriptor Version exceeds the returned buffer"
+    } elseif ($size -lt $version) {
+        $headerReason = "Descriptor Size is smaller than Version"
+    } elseif ($size -gt $Buffer.Length) {
+        $headerReason = "Descriptor Size exceeds the returned buffer"
     }
 
-    if ($PropertyId -notin @(49, 50, 67, 68)) {
+    if (-not $isProtocol) {
         $formats = @{ 0="STORAGE_DEVICE_DESCRIPTOR"; 2="STORAGE_DEVICE_ID_DESCRIPTOR"; 3="STORAGE_DEVICE_UNIQUE_IDENTIFIER"; 56="STORAGE_DEVICE_MANAGEMENT_STATUS"; 57="STORAGE_ADAPTER_SERIAL_NUMBER" }
         $format = $formats[[int]$PropertyId]
         if ($headerReason) {
@@ -134,18 +153,6 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "SUPPORTED" -ObservedFormat $format -Reason "Recognized bounded descriptor" -RawBytes $Buffer
     }
 
-    $protocol = [BitConverter]::ToUInt32($Buffer, 8)
-    $dataType = [BitConverter]::ToUInt32($Buffer, 12)
-    $requestValue = [BitConverter]::ToUInt32($Buffer, 16)
-    $format = "STORAGE_PROTOCOL_DATA_DESCRIPTOR"
-    if ($protocol -eq 3 -and $dataType -eq 1) {
-        $format = $(if ($requestValue -eq 1) { "NVME_IDENTIFY_CONTROLLER" } elseif ($requestValue -eq 0) { "NVME_IDENTIFY_NAMESPACE" } else { "NVME_IDENTIFY_OTHER" })
-    } elseif ($protocol -eq 2 -and $dataType -eq 1) {
-        $format = "ATA_IDENTIFY_DEVICE"
-    }
-    if ($protocol -ne 3 -or $dataType -ne 1 -or $requestValue -ne 1) {
-        return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "NOT_PROBED" -ObservedFormat $format -Reason "Only NVMe Identify Controller is enabled for protocol-specific inspection" -RawBytes $Buffer
-    }
     if ($headerReason) {
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason $headerReason -RawBytes $Buffer
     }
@@ -162,6 +169,10 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
     }
     if ($dataLength -lt 4096) {
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "PARTIAL" -ObservedFormat $format -Reason "Identify data requires 4096 bytes" -RawBytes $Buffer
+    }
+    $payloadEnd = [uint64]$dataStart + $dataLength
+    if ([uint64]$size -ne $payloadEnd) {
+        return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason "Descriptor Size is inconsistent with protocol payload bounds" -RawBytes $Buffer
     }
     return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "SUPPORTED" -ObservedFormat $format -Reason "Recognized protocol descriptor and bounded payload" -RawBytes $Buffer
 }
