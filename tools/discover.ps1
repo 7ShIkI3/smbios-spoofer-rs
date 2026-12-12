@@ -59,8 +59,12 @@ function ConvertTo-SmbiosInventory([byte[]]$RawBytes) {
     $available = $RawBytes.Length - 8
     $version = "{0}.{1}" -f $RawBytes[1], $RawBytes[2]
     $result.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus "OBSERVED" -ObservedFormat "RawSMBIOSData" -FormatVersion $version -Reason ("DmiRevision={0}; Used20CallingMethod={1}; declared_length={2}" -f $RawBytes[3], $RawBytes[0], $declared) -RawBytes $RawBytes[0..7]))
-    $result.Add((New-DiscoveryObservation -Domain "SMBIOS_EPS" -ParserStatus "NOT_OBSERVABLE_FROM_WINDOWS" -Reason "RSMB does not expose the SMBIOS Entry Point or its checksum"))
-    if ($declared -eq 0 -or $declared -gt $available) {
+    $result.Add((New-DiscoveryObservation -Domain "SMBIOS_EPS" -ParserStatus "NOT_OBSERVABLE_FROM_WINDOWS" -Reason "RSMB does not expose the SMBIOS Entry Point (_SM_/_SM3_) or its checksum"))
+    if ($declared -eq 0) {
+        $result.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus "MALFORMED" -ObservedFormat "RawSMBIOSData" -Reason "Declared table length is zero" -RawBytes $RawBytes))
+        return $result.ToArray()
+    }
+    if ($declared -gt $available) {
         $result.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus "MALFORMED" -ObservedFormat "RawSMBIOSData" -Reason ("Declared table length {0} exceeds available {1}" -f $declared, $available) -RawBytes $RawBytes))
         return $result.ToArray()
     }
