@@ -1151,7 +1151,12 @@ switch ($Mode) {
         Invoke-DeepIoctlAudit
     }
     "discover" {
-        $discoveryReport = Invoke-MultiPcDiscovery -OutputPath $OutputPath
+        try {
+            $discoveryReport = Invoke-MultiPcDiscovery -OutputPath $OutputPath
+        } catch {
+            Write-Host "DISCOVER error=INTERNAL_OR_WRITE_FAILURE"
+            exit 1
+        }
         if ($discoveryReport.collection_incomplete) { exit 2 }
         exit 0
     }

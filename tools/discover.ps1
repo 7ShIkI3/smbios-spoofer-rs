@@ -247,8 +247,8 @@ function Read-RawSmbiosInventory {
         [uint32]$error = 0
         $bytes = [SmbiosDiscoveryNative]::ReadSmbios([ref]$error)
         if ($bytes) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$bytes; Reason="" } }
-        return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="GetSystemFirmwareTable error=$error" }
-    } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason=$_.Exception.Message } }
+        return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="SMBIOS inventory is unavailable" }
+    } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="SMBIOS inventory is unavailable" } }
 }
 
 function Get-PhysicalDiskInventory {
@@ -257,25 +257,50 @@ function Get-PhysicalDiskInventory {
     })
 }
 
-function Read-StoragePropertyInventory([string]$Path, [uint32]$PropertyId) {
+function Read-StoragePropertyInventory {
+    param(
+        [string]$Path,
+        [uint32]$PropertyId,
+        [scriptblock]$NativeQueryProvider = $null
+    )
+    $allowedProperties = @(0, 2, 3, 49, 50, 56, 57, 67, 68)
+    if ($PropertyId -notin $allowedProperties) {
+        return [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="Storage property is outside the discovery allowlist" }
+    }
     try {
-        Initialize-DiscoveryNative
         [uint32]$error = 0
-        $bytes = [SmbiosDiscoveryNative]::QueryProperty($Path, $PropertyId, [ref]$error)
-        if ($bytes) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$bytes; Reason="" } }
+        if ($NativeQueryProvider) {
+            [byte[]]$bytes = & $NativeQueryProvider $Path $PropertyId
+        } else {
+            Initialize-DiscoveryNative
+            [byte[]]$bytes = [SmbiosDiscoveryNative]::QueryProperty($Path, $PropertyId, [ref]$error)
+        }
+        if ($bytes -and $bytes.Length -gt 0) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$bytes; Reason="" } }
         $status = $(if ($error -eq 5) { "ACCESS_DENIED" } elseif ($error -in @(1,50,87,1168)) { "UNSUPPORTED" } else { "UNAVAILABLE" })
-        return [pscustomobject]@{ Status=$status; RawBytes=@(); Reason="Storage query error=$error" }
-    } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason=$_.Exception.Message } }
+        $reason = $(if ($status -eq "ACCESS_DENIED") { "Storage property access was denied" } elseif ($status -eq "UNSUPPORTED") { "Storage property is unsupported" } else { "Storage property is unavailable" })
+        return [pscustomobject]@{ Status=$status; RawBytes=@(); Reason=$reason }
+    } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="Storage property is unavailable" } }
 }
 
 function Write-DiscoveryReport([pscustomobject]$Report, [string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return }
     $full = [System.IO.Path]::GetFullPath($Path)
-    if (Test-Path -LiteralPath $full) { throw "Refusing to overwrite existing report: $full" }
     $parent = Split-Path -Parent $full
-    if (-not (Test-Path -LiteralPath $parent)) { throw "Report directory does not exist: $parent" }
+    if (-not [System.IO.Directory]::Exists($parent)) {
+        throw [System.IO.DirectoryNotFoundException]::new("Discovery report directory does not exist")
+    }
     $json = $Report | ConvertTo-Json -Depth 8
-    [System.IO.File]::WriteAllText($full, $json, (New-Object System.Text.UTF8Encoding($false)))
+    $stream = $null
+    $writer = $null
+    try {
+        $stream = [System.IO.FileStream]::new($full, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $writer = [System.IO.StreamWriter]::new($stream, (New-Object System.Text.UTF8Encoding($false)))
+        $writer.Write($json)
+    } catch [System.IO.IOException] {
+        throw [System.IO.IOException]::new("Discovery report could not be written")
+    } finally {
+        if ($writer) { $writer.Dispose() } elseif ($stream) { $stream.Dispose() }
+    }
 }
 
 function Invoke-MultiPcDiscovery {
@@ -293,38 +318,48 @@ function Invoke-MultiPcDiscovery {
             @(ConvertTo-SmbiosInventory -RawBytes $smbios.RawBytes) | ForEach-Object { $observations.Add($_) }
         } else {
             $incomplete = $true
-            $observations.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus $smbios.Status -Reason $smbios.Reason))
+            $status = $(if ($smbios.Status -in @("ACCESS_DENIED", "UNAVAILABLE", "UNSUPPORTED")) { [string]$smbios.Status } else { "UNAVAILABLE" })
+            $reason = $(if ($status -eq "ACCESS_DENIED") { "SMBIOS inventory access was denied" } elseif ($status -eq "UNSUPPORTED") { "SMBIOS inventory is unsupported" } else { "SMBIOS inventory is unavailable" })
+            $observations.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus $status -Reason $reason))
         }
     } catch {
         $incomplete = $true
-        $observations.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus "UNAVAILABLE" -Reason $_.Exception.Message))
+        $observations.Add((New-DiscoveryObservation -Domain "SMBIOS" -ParserStatus "UNAVAILABLE" -Reason "SMBIOS inventory is unavailable"))
     }
     $observations.Add((New-DiscoveryObservation -Domain "UEFI" -ParserStatus "NOT_OBSERVABLE_FROM_WINDOWS" -Reason "Pre-boot protocols require the separate UEFI audit path"))
 
     $disks = @()
     try { $disks = @(& $DiskProvider) } catch {
         $incomplete = $true
-        $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -ParserStatus "UNAVAILABLE" -Reason $_.Exception.Message))
+        $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -ParserStatus "UNAVAILABLE" -Reason "Physical disk inventory is unavailable"))
     }
     $properties = @(0, 2, 3, 49, 50, 56, 57, 67, 68)
     $notProbed = @("IOCTL_STORAGE_PROTOCOL_COMMAND", "SMART_RCV_DRIVE_DATA", "IOCTL_ATA_PASS_THROUGH", "IOCTL_ATA_PASS_THROUGH_DIRECT", "IOCTL_SCSI_PASS_THROUGH", "IOCTL_SCSI_PASS_THROUGH_DIRECT", "IOCTL_SCSI_MINIPORT", "IOCTL_SCSI_GET_INQUIRY_DATA")
     foreach ($disk in $disks) {
+        $diskPath = [string]$disk.Path
+        if ($diskPath -notmatch '^\\\\\.\\PhysicalDrive(0|[1-9][0-9]*)$') {
+            $incomplete = $true
+            $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -ParserStatus "UNAVAILABLE" -Reason "Physical disk inventory returned an invalid device path"))
+            continue
+        }
         foreach ($propertyId in $properties) {
             try {
-                $native = & $PropertyProvider $disk.Path ([uint32]$propertyId)
+                $native = & $PropertyProvider $diskPath ([uint32]$propertyId)
                 if ($native.Status -eq "OBSERVED") {
-                    $observations.Add((Get-ObservedStorageFormat -PropertyId ([uint32]$propertyId) -Buffer $native.RawBytes -Device $disk.Path))
+                    $observations.Add((Get-ObservedStorageFormat -PropertyId ([uint32]$propertyId) -Buffer $native.RawBytes -Device $diskPath))
                 } else {
-                    if ($native.Status -in @("ACCESS_DENIED", "UNAVAILABLE")) { $incomplete = $true }
-                    $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $disk.Path -Property $propertyId -ParserStatus $native.Status -Reason $native.Reason))
+                    $status = $(if ($native.Status -in @("ACCESS_DENIED", "UNAVAILABLE", "UNSUPPORTED")) { [string]$native.Status } else { "UNAVAILABLE" })
+                    if ($status -in @("ACCESS_DENIED", "UNAVAILABLE")) { $incomplete = $true }
+                    $reason = $(if ($status -eq "ACCESS_DENIED") { "Storage property access was denied" } elseif ($status -eq "UNSUPPORTED") { "Storage property is unsupported" } else { "Storage property is unavailable" })
+                    $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $diskPath -Property $propertyId -ParserStatus $status -Reason $reason))
                 }
             } catch {
                 $incomplete = $true
-                $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $disk.Path -Property $propertyId -ParserStatus "UNAVAILABLE" -Reason $_.Exception.Message))
+                $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $diskPath -Property $propertyId -ParserStatus "UNAVAILABLE" -Reason "Storage property is unavailable"))
             }
         }
         foreach ($ioctl in $notProbed) {
-            $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $disk.Path -Ioctl $ioctl -ParserStatus "NOT_PROBED" -Reason "Read-only discovery does not issue active PassThrough or SMART commands"))
+            $observations.Add((New-DiscoveryObservation -Domain "STORAGE" -Device $diskPath -Ioctl $ioctl -ParserStatus "NOT_PROBED" -Reason "Read-only discovery does not issue active PassThrough or SMART commands"))
         }
     }
     $report = [pscustomobject]@{
@@ -346,7 +381,7 @@ function Invoke-MultiPcDiscovery {
     Write-Host ("SUMMARY observations={0} disks={1} incomplete={2}" -f $observations.Count, $disks.Count, $incomplete)
     if ($OutputPath) {
         Write-DiscoveryReport -Report $report -Path $OutputPath
-        Write-Host "JSON report written: $OutputPath"
+        Write-Host "JSON report written"
     }
     return $report
 }

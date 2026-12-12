@@ -2,6 +2,17 @@
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\tools\discover.ps1")
 
+# Reserve the native type name with a no-hardware test double. This also makes
+# RED runs safe before the production injection seam exists.
+if (-not ("SmbiosDiscoveryNative" -as [type])) {
+    Add-Type -TypeDefinition @"
+public static class SmbiosDiscoveryNative {
+    public static byte[] ReadSmbios(out uint error) { error = 87; return null; }
+    public static byte[] QueryProperty(string path, uint propertyId, out uint error) { error = 87; return null; }
+}
+"@
+}
+
 $script:Failures = 0
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { $script:Failures++; Write-Host "FAIL: $Message" -ForegroundColor Red }
@@ -398,28 +409,203 @@ $fakeDisks = { @(
     [pscustomobject]@{ Path="\\.\PhysicalDrive0"; DeviceId="0"; BusType="NVMe" },
     [pscustomobject]@{ Path="\\.\PhysicalDrive1"; DeviceId="1"; BusType="SATA" }
 ) }
+$script:fakePropertyCalls = @()
 $fakeProperty = {
     param($Path, $PropertyId)
+    $script:fakePropertyCalls += ,([pscustomobject]@{ Path=$Path; PropertyId=[uint32]$PropertyId })
     if ($PropertyId -eq 50) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=$nvme; Reason="" } }
     return [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="Simulated unsupported property" }
 }
 $report = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $fakeProperty
 Assert-Equal 1 @($report.observations | Where-Object { $_.domain -eq "UEFI" }).Count "UEFI must have one explicit non-observable status"
 Assert-Equal 1 @($report.observations | Where-Object { $_.device -eq "\\.\PhysicalDrive1" -and $_.property -eq 50 }).Count "Second disk must include property 50"
+$expectedProperties = @(0, 2, 3, 49, 50, 56, 57, 67, 68)
+$expectedNotProbed = @("IOCTL_STORAGE_PROTOCOL_COMMAND", "SMART_RCV_DRIVE_DATA", "IOCTL_ATA_PASS_THROUGH", "IOCTL_ATA_PASS_THROUGH_DIRECT", "IOCTL_SCSI_PASS_THROUGH", "IOCTL_SCSI_PASS_THROUGH_DIRECT", "IOCTL_SCSI_MINIPORT", "IOCTL_SCSI_GET_INQUIRY_DATA")
+foreach ($diskPath in @("\\.\PhysicalDrive0", "\\.\PhysicalDrive1")) {
+    foreach ($propertyId in $expectedProperties) {
+        Assert-Equal 1 @($report.observations | Where-Object { $_.device -eq $diskPath -and $null -ne $_.property -and [uint32]$_.property -eq $propertyId }).Count "Property $propertyId must be reported once for $diskPath"
+        Assert-Equal 1 @($script:fakePropertyCalls | Where-Object { $_.Path -eq $diskPath -and $_.PropertyId -eq $propertyId }).Count "Provider must receive property $propertyId and path $diskPath"
+    }
+    foreach ($ioctl in $expectedNotProbed) {
+        $notProbedObs = @($report.observations | Where-Object { $_.device -eq $diskPath -and $_.ioctl -eq $ioctl })
+        Assert-Equal 1 $notProbedObs.Count "$ioctl must be reported once for $diskPath"
+        Assert-Equal "NOT_PROBED" $notProbedObs[0].parser_status "$ioctl must remain NOT_PROBED for $diskPath"
+    }
+}
+Assert-Equal 18 $script:fakePropertyCalls.Count "Two disks must produce exactly eighteen property calls"
 $json = $report | ConvertTo-Json -Depth 8
 Assert-True ($json -notmatch "CDA7N|YF0W|MachineGuid|SerialNumber|raw_bytes") "JSON must not contain identifiers or raw buffers"
 
 $existing = Join-Path ([System.IO.Path]::GetTempPath()) "existing-discovery-$PID-$([guid]::NewGuid().ToString('N')).json"
 Set-Content -LiteralPath $existing -Value "keep" -Encoding UTF8
-$threw = $false
-try { Write-DiscoveryReport -Report $report -Path $existing } catch { $threw = $true }
-Assert-True $threw "Existing JSON must never be overwritten"
+$existingException = $null
+try { Write-DiscoveryReport -Report $report -Path $existing } catch { $existingException = $_.Exception }
+Assert-True ($null -ne $existingException) "Existing JSON must never be overwritten"
+Assert-True ($existingException -is [System.IO.IOException]) "CreateNew collision must surface as IOException"
 Assert-Equal "keep" (Get-Content -LiteralPath $existing -Raw).Trim() "Existing JSON content must remain unchanged"
 Remove-Item -LiteralPath $existing -Force
 
 $deniedProperty = { param($Path, $PropertyId) [pscustomobject]@{ Status="ACCESS_DENIED"; RawBytes=@(); Reason="Simulated denial" } }
 $denied = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $deniedProperty
 Assert-True $denied.collection_incomplete "Access denied must make collection incomplete"
+
+$script:nativeSpyCalls = @()
+$nativeSpy = {
+    param($Path, $PropertyId)
+    $script:nativeSpyCalls += ,([pscustomobject]@{ Path=$Path; PropertyId=[uint32]$PropertyId })
+    return ,([byte[]](1, 2, 3))
+}
+foreach ($propertyId in $expectedProperties) {
+    $nativeAllowed = $null
+    try {
+        $nativeAllowed = Read-StoragePropertyInventory -Path "\\.\PhysicalDrive0" -PropertyId $propertyId -NativeQueryProvider $nativeSpy
+    } catch { }
+    Assert-Equal "OBSERVED" $nativeAllowed.Status "Allowed native property $propertyId must reach the injected native provider"
+}
+foreach ($propertyId in @(1, 4, 48, 51, 55, 58, 66, 69, [uint32]::MaxValue)) {
+    $nativeDenied = $null
+    try {
+        $nativeDenied = Read-StoragePropertyInventory -Path "\\.\PhysicalDrive0" -PropertyId $propertyId -NativeQueryProvider $nativeSpy
+    } catch { }
+    Assert-Equal "UNSUPPORTED" $nativeDenied.Status "Forbidden native property $propertyId must be rejected before any query"
+    Assert-Equal 0 @($nativeDenied.RawBytes).Count "Forbidden native property $propertyId must not return a buffer"
+}
+Assert-Equal $expectedProperties.Count $script:nativeSpyCalls.Count "Native provider must receive exactly the nine allowlisted properties"
+for ($i = 0; $i -lt $expectedProperties.Count; $i++) {
+    Assert-Equal $expectedProperties[$i] $script:nativeSpyCalls[$i].PropertyId "Native allowlist order and value at index $i"
+}
+
+$reviewTemp = Join-Path ([System.IO.Path]::GetTempPath()) "discovery-review-$PID-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $reviewTemp -Force | Out-Null
+function Assert-TextExcludesCanaries([string]$Text, [string[]]$Canaries, [string]$Message) {
+    foreach ($canary in $Canaries) {
+        Assert-True ($Text.IndexOf($canary, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) $Message
+    }
+}
+try {
+    $jsonOutput = Join-Path $reviewTemp "CANARY-OUTPUT-PATH-report.json"
+    $jsonConsole = Join-Path $reviewTemp "json-console.txt"
+    $jsonReport = Invoke-MultiPcDiscovery -OutputPath $jsonOutput -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $fakeProperty 6>$jsonConsole
+    Assert-True (Test-Path -LiteralPath $jsonOutput) "A new JSON report must be created successfully"
+    $writtenReport = Get-Content -LiteralPath $jsonOutput -Raw | ConvertFrom-Json
+    Assert-Equal 1 $writtenReport.schema_version "Written JSON schema version"
+    Assert-True $writtenReport.read_only "Written JSON must remain marked read-only"
+    Assert-Equal $jsonReport.observations.Count $writtenReport.observations.Count "Written JSON must contain every observation"
+    $jsonBytes = [System.IO.File]::ReadAllBytes($jsonOutput)
+    Assert-True (-not ($jsonBytes.Length -ge 3 -and $jsonBytes[0] -eq 0xEF -and $jsonBytes[1] -eq 0xBB -and $jsonBytes[2] -eq 0xBF)) "JSON output must be UTF-8 without BOM"
+    Assert-TextExcludesCanaries (Get-Content -LiteralPath $jsonConsole -Raw) @("CANARY-OUTPUT-PATH") "Console must not echo an external output path"
+
+    $beforeCollision = Get-Content -LiteralPath $jsonOutput -Raw
+    $collisionException = $null
+    try { Write-DiscoveryReport -Report $jsonReport -Path $jsonOutput } catch { $collisionException = $_.Exception }
+    Assert-True ($collisionException -is [System.IO.IOException]) "A collision at write time must throw IOException"
+    Assert-Equal $beforeCollision (Get-Content -LiteralPath $jsonOutput -Raw) "A write-time collision must leave existing content unchanged"
+
+    $writeError = $null
+    try { Write-DiscoveryReport -Report $jsonReport -Path (Join-Path $reviewTemp "missing\report.json") } catch { $writeError = $_.Exception }
+    Assert-True ($null -ne $writeError) "A report write error must be surfaced"
+
+    $reviewCanaries = [string[]]@(
+        "CANARY-SMBIOS-EXCEPTION-ZX927",
+        "CANARY-SMBIOS-REASON-ZX927",
+        "CANARY-DISK-EXCEPTION-ZX927",
+        "CANARY-PROPERTY-REASON-ZX927",
+        "CANARY-PROPERTY-EXCEPTION-ZX927",
+        "CANARY-NATIVE-EXCEPTION-ZX927",
+        "CANARY-DEVICE-PATH-ZX927"
+    )
+    $privacySmbios = { throw "CANARY-SMBIOS-EXCEPTION-ZX927 C:\private\smbios" }
+    $privacyProperty = {
+        param($Path, $PropertyId)
+        if ($PropertyId -eq 0) { return [pscustomobject]@{ Status="ACCESS_DENIED"; RawBytes=@(); Reason="CANARY-PROPERTY-REASON-ZX927 \\.\PhysicalDrivePrivate" } }
+        if ($PropertyId -eq 2) { throw "CANARY-PROPERTY-EXCEPTION-ZX927 C:\private\storage" }
+        return [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="CANARY-PROPERTY-REASON-ZX927" }
+    }
+    $oneDisk = { @([pscustomobject]@{ Path="\\.\PhysicalDrive0"; DeviceId="0"; BusType="NVMe" }) }
+    $privacyConsole = Join-Path $reviewTemp "privacy-console.txt"
+    $privacyReport = Invoke-MultiPcDiscovery -SmbiosProvider $privacySmbios -DiskProvider $oneDisk -PropertyProvider $privacyProperty 6>$privacyConsole
+    $privacyJson = $privacyReport | ConvertTo-Json -Depth 8
+    $privacyObservations = $privacyReport.observations | ForEach-Object { $_.PSObject.Properties.Value } | Out-String
+    Assert-TextExcludesCanaries $privacyJson $reviewCanaries "Provider errors must not leak into JSON"
+    Assert-TextExcludesCanaries $privacyObservations $reviewCanaries "Provider errors must not leak into observations"
+    Assert-TextExcludesCanaries (Get-Content -LiteralPath $privacyConsole -Raw) $reviewCanaries "Provider errors must not leak into console"
+    Assert-Equal "UNAVAILABLE" $privacyReport.observations[0].parser_status "SMBIOS exceptions must retain a useful unavailable status"
+    Assert-Equal "ACCESS_DENIED" @($privacyReport.observations | Where-Object { $_.property -eq 0 })[0].parser_status "Access denied status must survive reason redaction"
+    Assert-Equal "UNAVAILABLE" @($privacyReport.observations | Where-Object { $_.property -eq 2 })[0].parser_status "Provider exceptions must become unavailable"
+
+    $diskErrorConsole = Join-Path $reviewTemp "disk-error-console.txt"
+    $diskErrorSmbios = { [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="CANARY-SMBIOS-REASON-ZX927" } }
+    $diskErrorProvider = { throw "CANARY-DISK-EXCEPTION-ZX927 C:\private\disks" }
+    $diskErrorReport = Invoke-MultiPcDiscovery -SmbiosProvider $diskErrorSmbios -DiskProvider $diskErrorProvider -PropertyProvider $fakeProperty 6>$diskErrorConsole
+    Assert-TextExcludesCanaries ($diskErrorReport | ConvertTo-Json -Depth 8) $reviewCanaries "SMBIOS reasons and disk exceptions must not leak into JSON"
+    Assert-TextExcludesCanaries ($diskErrorReport.observations | Out-String) $reviewCanaries "SMBIOS reasons and disk exceptions must not leak into observations"
+    Assert-TextExcludesCanaries (Get-Content -LiteralPath $diskErrorConsole -Raw) $reviewCanaries "SMBIOS reasons and disk exceptions must not leak into console"
+
+    $nativeExceptionProvider = { param($Path, $PropertyId) throw "CANARY-NATIVE-EXCEPTION-ZX927" }
+    $nativeExceptionResult = Read-StoragePropertyInventory -Path "\\.\PhysicalDrive0" -PropertyId 0 -NativeQueryProvider $nativeExceptionProvider
+    Assert-Equal "UNAVAILABLE" $nativeExceptionResult.Status "Native provider exceptions must become unavailable"
+    Assert-TextExcludesCanaries $nativeExceptionResult.Reason $reviewCanaries "Native exception messages must not be copied"
+
+    $script:invalidPathCalls = 0
+    $invalidPathProperty = { param($Path, $PropertyId) $script:invalidPathCalls++; return [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="" } }
+    $invalidPathDisk = { @([pscustomobject]@{ Path="\\.\PhysicalDrive0-CANARY-DEVICE-PATH-ZX927"; DeviceId="x"; BusType="x" }) }
+    $invalidPathConsole = Join-Path $reviewTemp "invalid-path-console.txt"
+    $invalidPathReport = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $invalidPathDisk -PropertyProvider $invalidPathProperty 6>$invalidPathConsole
+    Assert-Equal 0 $script:invalidPathCalls "An invalid external device path must never reach the property provider"
+    Assert-TextExcludesCanaries ($invalidPathReport | ConvertTo-Json -Depth 8) $reviewCanaries "External device paths must not leak into JSON"
+    Assert-TextExcludesCanaries ($invalidPathReport.observations | Out-String) $reviewCanaries "External device paths must not leak into observations"
+    Assert-TextExcludesCanaries (Get-Content -LiteralPath $invalidPathConsole -Raw) $reviewCanaries "External device paths must not leak into console"
+
+    $cliRoot = Join-Path $reviewTemp "cli"
+    $cliTools = Join-Path $cliRoot "tools"
+    New-Item -ItemType Directory -Path $cliTools -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\install.ps1") -Destination (Join-Path $cliRoot "install.ps1")
+    @'
+function Invoke-MultiPcDiscovery {
+    param([string]$OutputPath = "")
+    if ($env:DISCOVERY_TEST_SCENARIO -eq "write-error") {
+        throw [System.IO.IOException]::new("CANARY-CLI-WRITE-EXCEPTION-ZX927 C:\private\report")
+    }
+    if ($OutputPath) {
+        [System.IO.File]::WriteAllText($OutputPath, '{"provider":"stub"}')
+    }
+    return [pscustomobject]@{ collection_incomplete = ($env:DISCOVERY_TEST_SCENARIO -eq "incomplete") }
+}
+'@ | Set-Content -LiteralPath (Join-Path $cliTools "discover.ps1") -Encoding UTF8
+    function Invoke-DiscoveryCliStub([string]$Root, [string]$Scenario, [string]$ReportPath = "") {
+        $env:DISCOVERY_TEST_SCENARIO = $Scenario
+        $cliArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $Root "install.ps1"), "-Mode", "discover")
+        if ($ReportPath) { $cliArgs += @("-OutputPath", $ReportPath) }
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $text = & powershell.exe @cliArgs 2>&1 | Out-String
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
+        return [pscustomobject]@{ ExitCode=$code; Text=$text }
+    }
+    $previousScenario = $env:DISCOVERY_TEST_SCENARIO
+    try {
+        $cliJson = Join-Path $reviewTemp "cli-report.json"
+        $cliComplete = Invoke-DiscoveryCliStub -Root $cliRoot -Scenario "complete" -ReportPath $cliJson
+        Assert-Equal 0 $cliComplete.ExitCode "CLI complete discovery must exit zero"
+        Assert-True (Test-Path -LiteralPath $cliJson) "CLI must forward OutputPath to the provider"
+        Assert-Equal '{"provider":"stub"}' (Get-Content -LiteralPath $cliJson -Raw).Trim() "CLI stub must receive the exact output path"
+
+        $cliIncomplete = Invoke-DiscoveryCliStub -Root $cliRoot -Scenario "incomplete"
+        Assert-Equal 2 $cliIncomplete.ExitCode "CLI incomplete discovery must exit two"
+
+        $cliError = Invoke-DiscoveryCliStub -Root $cliRoot -Scenario "write-error"
+        Assert-Equal 1 $cliError.ExitCode "CLI write errors must exit one"
+        Assert-TextExcludesCanaries $cliError.Text @("CANARY-CLI-WRITE-EXCEPTION-ZX927", "C:\private\report") "CLI must redact internal and write exception details"
+    } finally {
+        $env:DISCOVERY_TEST_SCENARIO = $previousScenario
+    }
+} finally {
+    Remove-Item -LiteralPath $reviewTemp -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 if ($script:Failures -gt 0) { exit 1 }
 Write-Host "Discovery tests: OK"
