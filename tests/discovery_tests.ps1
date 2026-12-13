@@ -13,6 +13,41 @@ public static class SmbiosDiscoveryNative {
 "@
 }
 
+if (-not ("DiscoveryFaultStream" -as [type])) {
+    Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+public sealed class DiscoveryFaultStream : Stream {
+    public static string Fault = "";
+    private readonly FileStream inner;
+    public DiscoveryFaultStream(string path) {
+        inner = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    }
+    public override bool CanRead { get { return false; } }
+    public override bool CanSeek { get { return false; } }
+    public override bool CanWrite { get { return true; } }
+    public override long Length { get { return inner.Length; } }
+    public override long Position { get { return inner.Position; } set { throw new NotSupportedException(); } }
+    public override void Flush() {
+        if (Fault == "Flush") throw new IOException("CANARY-FLUSH-FAULT C:\\private\\flush");
+        inner.Flush();
+    }
+    public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+    public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+    public override void SetLength(long value) { throw new NotSupportedException(); }
+    public override void Write(byte[] buffer, int offset, int count) {
+        if (Fault == "Write") throw new IOException("CANARY-WRITE-FAULT C:\\private\\write");
+        inner.Write(buffer, offset, count);
+    }
+    protected override void Dispose(bool disposing) {
+        base.Dispose(disposing);
+        if (disposing) inner.Dispose();
+        if (Fault == "Dispose") throw new IOException("CANARY-DISPOSE-FAULT C:\\private\\dispose");
+    }
+}
+"@
+}
+
 $script:Failures = 0
 function Assert-True([bool]$Condition, [string]$Message) {
     if (-not $Condition) { $script:Failures++; Write-Host "FAIL: $Message" -ForegroundColor Red }
@@ -156,16 +191,34 @@ $descriptorCases = @(
     @{ Id = 2; Length = 12; Format = "STORAGE_DEVICE_ID_DESCRIPTOR" },
     @{ Id = 3; Length = 20; Format = "STORAGE_DEVICE_UNIQUE_IDENTIFIER" },
     @{ Id = 56; Length = 12; Format = "STORAGE_DEVICE_MANAGEMENT_STATUS" },
-    @{ Id = 57; Length = 16; Format = "STORAGE_ADAPTER_SERIAL_NUMBER" }
+    @{ Id = 57; Length = 264; Format = "STORAGE_ADAPTER_SERIAL_NUMBER" }
 )
 foreach ($case in $descriptorCases) {
     $descriptorBuffer = New-Object byte[] $case.Length
     [BitConverter]::GetBytes([uint32]$case.Length).CopyTo($descriptorBuffer, 0)
     [BitConverter]::GetBytes([uint32]$case.Length).CopyTo($descriptorBuffer, 4)
+    if ($case.Id -eq 57) {
+        [System.Text.Encoding]::Unicode.GetBytes("ADAPTER-SERIAL").CopyTo($descriptorBuffer, 8)
+    }
     $descriptorObs = Get-ObservedStorageFormat -PropertyId $case.Id -Buffer $descriptorBuffer
     Assert-Equal $case.Format $descriptorObs.observed_format "Descriptor format for property $($case.Id)"
     Assert-Equal "SUPPORTED" $descriptorObs.parser_status "Descriptor parser for property $($case.Id)"
 }
+
+$invalidUtf16Adapter = New-Object byte[] 264
+[BitConverter]::GetBytes([uint32]264).CopyTo($invalidUtf16Adapter, 0)
+[BitConverter]::GetBytes([uint32]264).CopyTo($invalidUtf16Adapter, 4)
+[BitConverter]::GetBytes([uint16]0xD800).CopyTo($invalidUtf16Adapter, 8)
+$invalidUtf16Obs = Get-ObservedStorageFormat -PropertyId 57 -Buffer $invalidUtf16Adapter
+Assert-Equal "MALFORMED" $invalidUtf16Obs.parser_status "Property 57 must reject an unpaired UTF-16 surrogate"
+Assert-True ($invalidUtf16Obs.reason -match "UTF-16") "Property 57 invalid UTF-16 reason"
+
+$unterminatedAdapter = New-Object byte[] 264
+[BitConverter]::GetBytes([uint32]264).CopyTo($unterminatedAdapter, 0)
+[BitConverter]::GetBytes([uint32]264).CopyTo($unterminatedAdapter, 4)
+for ($i = 0; $i -lt 128; $i++) { $unterminatedAdapter[8 + $i * 2] = 0x41 }
+$unterminatedAdapterObs = Get-ObservedStorageFormat -PropertyId 57 -Buffer $unterminatedAdapter
+Assert-Equal "MALFORMED" $unterminatedAdapterObs.parser_status "Property 57 must require an in-bounds UTF-16 terminator"
 
 $descriptorCanary = "CANARY-DESCRIPTOR-VARIABLE-DATA-ZX927"
 $descriptorTail = [System.Text.Encoding]::ASCII.GetBytes($descriptorCanary)
@@ -324,7 +377,7 @@ Assert-Equal "MALFORMED" $shortNvmeControllerObs.parser_status "Identified NVMe 
 $minimumCases = @(
     @{ Id = 0; Length = 40 }, @{ Id = 2; Length = 12 }, @{ Id = 3; Length = 20 },
     @{ Id = 49; Length = 48 }, @{ Id = 50; Length = 48 }, @{ Id = 56; Length = 12 },
-    @{ Id = 57; Length = 16 }, @{ Id = 67; Length = 48 }, @{ Id = 68; Length = 48 }
+    @{ Id = 57; Length = 264 }, @{ Id = 67; Length = 48 }, @{ Id = 68; Length = 48 }
 )
 foreach ($case in $minimumCases) {
     $minimumBuffer = New-Object byte[] ($case.Length - 1)
@@ -449,6 +502,22 @@ $deniedProperty = { param($Path, $PropertyId) [pscustomobject]@{ Status="ACCESS_
 $denied = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $deniedProperty
 Assert-True $denied.collection_incomplete "Access denied must make collection incomplete"
 
+$emptyDisks = { @() }
+$missingParserReport = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $emptyDisks -PropertyProvider $fakeProperty
+Assert-True (-not $missingParserReport.collection_incomplete) "MISSING_PARSER alone must remain non-fatal"
+
+$malformedSmbios = { [pscustomobject]@{ Status="OBSERVED"; RawBytes=$truncated; Reason="" } }
+$malformedSmbiosReport = Invoke-MultiPcDiscovery -SmbiosProvider $malformedSmbios -DiskProvider $emptyDisks -PropertyProvider $fakeProperty
+Assert-True $malformedSmbiosReport.collection_incomplete "MALFORMED SMBIOS must make collection incomplete"
+
+$malformedStorageProperty = {
+    param($Path, $PropertyId)
+    if ($PropertyId -eq 0) { return [pscustomobject]@{ Status="OBSERVED"; RawBytes=([byte[]](1,2,3)); Reason="" } }
+    return [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="" }
+}
+$malformedStorageReport = Invoke-MultiPcDiscovery -SmbiosProvider $fakeSmbios -DiskProvider $fakeDisks -PropertyProvider $malformedStorageProperty
+Assert-True $malformedStorageReport.collection_incomplete "MALFORMED storage must make collection incomplete"
+
 $script:nativeSpyCalls = @()
 $nativeSpy = {
     param($Path, $PropertyId)
@@ -500,6 +569,23 @@ try {
     try { Write-DiscoveryReport -Report $jsonReport -Path $jsonOutput } catch { $collisionException = $_.Exception }
     Assert-True ($collisionException -is [System.IO.IOException]) "A collision at write time must throw IOException"
     Assert-Equal $beforeCollision (Get-Content -LiteralPath $jsonOutput -Raw) "A write-time collision must leave existing content unchanged"
+
+    $faultFactory = { param($TempPath) [DiscoveryFaultStream]::new($TempPath) }
+    foreach ($fault in @("Write", "Flush", "Dispose")) {
+        [DiscoveryFaultStream]::Fault = $fault
+        $faultPath = Join-Path $reviewTemp "CANARY-$fault-FINAL.json"
+        $beforeFaultFiles = @(Get-ChildItem -LiteralPath $reviewTemp -File | ForEach-Object Name)
+        $faultException = $null
+        try {
+            Write-DiscoveryReport -Report $jsonReport -Path $faultPath -StreamFactory $faultFactory
+        } catch { $faultException = $_.Exception }
+        Assert-True ($faultException -is [System.IO.IOException]) "$fault failure must surface as IOException"
+        Assert-True (-not (Test-Path -LiteralPath $faultPath)) "$fault failure must never publish a partial final file"
+        $afterFaultFiles = @(Get-ChildItem -LiteralPath $reviewTemp -File | ForEach-Object Name)
+        Assert-Equal ($beforeFaultFiles -join ",") ($afterFaultFiles -join ",") "$fault failure must clean its temporary file"
+        Assert-TextExcludesCanaries $faultException.Message @("CANARY", "C:\private", $faultPath) "$fault failure must redact stream and path details"
+    }
+    [DiscoveryFaultStream]::Fault = ""
 
     $writeError = $null
     try { Write-DiscoveryReport -Report $jsonReport -Path (Join-Path $reviewTemp "missing\report.json") } catch { $writeError = $_.Exception }
@@ -600,6 +686,44 @@ function Invoke-MultiPcDiscovery {
         $cliError = Invoke-DiscoveryCliStub -Root $cliRoot -Scenario "write-error"
         Assert-Equal 1 $cliError.ExitCode "CLI write errors must exit one"
         Assert-TextExcludesCanaries $cliError.Text @("CANARY-CLI-WRITE-EXCEPTION-ZX927", "C:\private\report") "CLI must redact internal and write exception details"
+
+        $realRoot = Join-Path $reviewTemp "real-cli"
+        $realTools = Join-Path $realRoot "tools"
+        New-Item -ItemType Directory -Path $realTools -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\install.ps1") -Destination (Join-Path $realRoot "install.ps1")
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "..\tools\discover.ps1") -Destination (Join-Path $realTools "discover.core.ps1")
+        @'
+. (Join-Path $PSScriptRoot "discover.core.ps1")
+Rename-Item -Path Function:\Invoke-MultiPcDiscovery -NewName Invoke-MultiPcDiscoveryCore
+function Invoke-MultiPcDiscovery {
+    param([string]$OutputPath = "")
+    $raw = if ($env:DISCOVERY_TEST_SCENARIO -eq "malformed") {
+        [byte[]](0, 3, 7, 0, 20, 0, 0, 0, 127, 4, 0, 0, 0, 0)
+    } else {
+        [byte[]](0, 3, 7, 0, 6, 0, 0, 0, 42, 4, 1, 0, 0, 0)
+    }
+    $smbios = { [pscustomobject]@{ Status="OBSERVED"; RawBytes=$raw; Reason="" } }.GetNewClosure()
+    $disks = { @() }
+    $properties = { param($Path, $PropertyId) [pscustomobject]@{ Status="UNSUPPORTED"; RawBytes=@(); Reason="" } }
+    Invoke-MultiPcDiscoveryCore -OutputPath $OutputPath -SmbiosProvider $smbios -DiskProvider $disks -PropertyProvider $properties
+}
+'@ | Set-Content -LiteralPath (Join-Path $realTools "discover.ps1") -Encoding UTF8
+
+        $realCompletePath = Join-Path $reviewTemp "real-complete.json"
+        $realComplete = Invoke-DiscoveryCliStub -Root $realRoot -Scenario "complete" -ReportPath $realCompletePath
+        Assert-Equal 0 $realComplete.ExitCode "Real orchestrator with MISSING_PARSER only must exit zero"
+        Assert-True (Test-Path -LiteralPath $realCompletePath) "Real orchestrator complete JSON must be published"
+        $realCompleteJson = Get-Content -LiteralPath $realCompletePath -Raw | ConvertFrom-Json
+        Assert-True $realCompleteJson.read_only "Real orchestrator must preserve read-only mode"
+        Assert-True (-not $realCompleteJson.collection_incomplete) "MISSING_PARSER must remain non-fatal through the real CLI"
+
+        $realMalformed = Invoke-DiscoveryCliStub -Root $realRoot -Scenario "malformed"
+        Assert-Equal 2 $realMalformed.ExitCode "Real orchestrator MALFORMED must exit two"
+
+        $realWritePath = Join-Path $reviewTemp "CANARY-REAL-MISSING\report.json"
+        $realWriteError = Invoke-DiscoveryCliStub -Root $realRoot -Scenario "complete" -ReportPath $realWritePath
+        Assert-Equal 1 $realWriteError.ExitCode "Real orchestrator write failure must exit one"
+        Assert-TextExcludesCanaries $realWriteError.Text @("CANARY-REAL-MISSING", $realWritePath) "Real CLI write failure must not disclose output paths"
     } finally {
         $env:DISCOVERY_TEST_SCENARIO = $previousScenario
     }

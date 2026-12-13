@@ -169,6 +169,16 @@ pub fn is_nvme_admin_identify_controller(
 
 // ─── Fonctions pures de parsing & patch (NVMe / ATA / SCSI) ─────────────────
 
+/// Borne une taille rapportée par un protocole à l'allocation réellement fournie.
+#[cfg(any(target_os = "uefi", test))]
+fn validated_response(buf: &[u8], reported_size: u32, minimum: usize) -> Option<&[u8]> {
+    let size = reported_size as usize;
+    if size < minimum || size > buf.len() {
+        return None;
+    }
+    Some(&buf[..size])
+}
+
 /// Convertit une tranche d'octets ASCII (avec espaces de padding en tête/queue)
 /// en buffer UTF-16 terminé par `0`.
 fn ascii_trimmed_to_u16(raw: &[u8]) -> [u16; 64] {
@@ -628,21 +638,23 @@ unsafe fn query_disk_hardware(
         )
     };
 
-    if status == Status::SUCCESS && (size as usize) >= 40 {
-        let is_nvme = is_nvme_interface(&iface, size as usize);
-        let (serial, model) = if is_nvme {
-            (
-                parse_nvme_identify_serial(&buf[..size as usize]),
-                parse_nvme_identify_model(&buf[..size as usize]),
-            )
-        } else {
-            (
-                parse_ata_identify_serial(&buf[..size as usize]),
-                parse_ata_identify_model(&buf[..size as usize]),
-            )
-        };
-        if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
-            return Some((is_nvme, serial, model));
+    if status == Status::SUCCESS {
+        if let Some(response) = validated_response(&buf, size, 40) {
+            let is_nvme = is_nvme_interface(&iface, response.len());
+            let (serial, model) = if is_nvme {
+                (
+                    parse_nvme_identify_serial(response),
+                    parse_nvme_identify_model(response),
+                )
+            } else {
+                (
+                    parse_ata_identify_serial(response),
+                    parse_ata_identify_model(response),
+                )
+            };
+            if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
+                return Some((is_nvme, serial, model));
+            }
         }
     }
 
@@ -656,11 +668,13 @@ unsafe fn query_disk_hardware(
             &mut ata_size as *mut u32,
         )
     };
-    if status_ata == Status::SUCCESS && (ata_size as usize) >= 40 {
-        let serial = parse_ata_identify_serial(&ata_buf[..ata_size as usize]);
-        let model = parse_ata_identify_model(&ata_buf[..ata_size as usize]);
-        if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
-            return Some((false, serial, model));
+    if status_ata == Status::SUCCESS {
+        if let Some(response) = validated_response(&ata_buf, ata_size, 40) {
+            let serial = parse_ata_identify_serial(response);
+            let model = parse_ata_identify_model(response);
+            if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
+                return Some((false, serial, model));
+            }
         }
     }
 
@@ -674,15 +688,17 @@ unsafe fn query_disk_hardware(
             &mut inq_size as *mut u32,
         )
     };
-    if status_inq == Status::SUCCESS && (inq_size as usize) >= 32 {
-        let model = parse_scsi_inquiry_model(&inq_buf[..inq_size as usize]);
-        let serial = if (inq_size as usize) >= 56 {
-            ascii_trimmed_to_u16(&inq_buf[36..56])
-        } else {
-            [0u16; 64]
-        };
-        if utils::str_len_u16(&model) > 0 || utils::str_len_u16(&serial) > 0 {
-            return Some((false, serial, model));
+    if status_inq == Status::SUCCESS {
+        if let Some(response) = validated_response(&inq_buf, inq_size, 32) {
+            let model = parse_scsi_inquiry_model(response);
+            let serial = if response.len() >= 56 {
+                ascii_trimmed_to_u16(&response[36..56])
+            } else {
+                [0u16; 64]
+            };
+            if utils::str_len_u16(&model) > 0 || utils::str_len_u16(&serial) > 0 {
+                return Some((false, serial, model));
+            }
         }
     }
 
@@ -1104,6 +1120,23 @@ mod tests {
         let new_sn = str_to_u16_buf("50026B769988DCBA");
         assert!(patch_scsi_inquiry_serial(&mut inq, &new_sn));
         assert_eq!(&inq[36..56], b"50026B769988DCBA    ");
+    }
+
+    #[test]
+    fn test_reported_response_sizes_are_bounded_by_their_allocations() {
+        for (capacity, minimum) in [
+            (NVME_IDENTIFY_SIZE, 40usize),
+            (ATA_IDENTIFY_SIZE, 40),
+            (96, 32),
+        ] {
+            let buffer = vec![0xA5u8; capacity];
+            let exact = validated_response(&buffer, capacity as u32, minimum)
+                .expect("the exact allocation size must be accepted");
+            assert_eq!(exact.len(), capacity);
+            assert!(validated_response(&buffer, (capacity + 1) as u32, minimum).is_none());
+            assert!(validated_response(&buffer, u32::MAX, minimum).is_none());
+            assert!(validated_response(&buffer, (minimum - 1) as u32, minimum).is_none());
+        }
     }
 
     #[test]

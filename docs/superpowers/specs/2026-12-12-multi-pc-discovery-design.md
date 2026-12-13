@@ -1,7 +1,7 @@
 # Conception — découverte multi-PC en lecture seule
 
-Date : 2026-12-12  
-Statut : conception validée oralement, en attente de revue écrite  
+Date : 2026-12-12
+Statut : conception validée oralement, en attente de revue écrite
 Périmètre : Windows d’abord, sans nouveau binaire UEFI ni instrumentation WDM
 
 ## 1. Objectif

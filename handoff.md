@@ -154,3 +154,39 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Mode audi
 - Le retrait PnP/surprise des périphériques filtrés nécessite encore un traitement explicite et une validation runtime ; les garde-fous structurels ne prouvent pas l'absence de crash ou de fuite noyau.
 - `SMART_RCV_DRIVE_DATA` hors réponse `IDENTIFY DEVICE`, ainsi que les variantes ATA/SCSI `*_DIRECT`, restent transmis sans patch dédié.
 - La restauration complète des identifiants Windows persistants et l'effacement du profil NVRAM lors du reset/uninstall restent à fiabiliser.
+
+---
+
+## 7. Reprise du 2026-12-13 — corrections de revue SMBIOS, WDM et discovery
+
+Base vérifiée : `3299774e9f7e6d118bdcf673e29802ebe24549eb`. Cette section remplace les affirmations antérieures concernant l'interception de `IOCTL_SCSI_MINIPORT`, `IOCTL_SCSI_GET_INQUIRY_DATA` et la mutation d'Identify Namespace.
+
+### Corrections appliquées
+
+- **SMBIOS** : les accesseurs typés exigent désormais la structure C complète dans la partie formatée validée. Les patchs et lectures utilisent des accesseurs bornés champ par champ afin de conserver les structures courtes sans jamais lire leurs chaînes ou la structure suivante. L'UUID Type 1 n'est lu ou écrit que si ses 16 octets sont présents (`length >= 0x18`).
+- **UEFI** : les tailles rapportées pour NVMe, ATA et SCSI Inquiry sont vérifiées contre les allocations réelles avant tout slicing ; une taille inférieure au minimum ou supérieure au buffer est rejetée.
+- **WDM** : le tag en entrée et le patch en sortie exigent des requêtes et ABI vérifiables. Sont ciblés uniquement NVMe Identify Controller (opcode `0x06`, CNS `1`, transfert 4096 octets), ATA Identify Device (`0xEC`, secteur de 512 octets), SMART Identify avec secteur complet, ATA PassThrough x64/WOW64 (`Length = 48/40`) et SCSI INQUIRY EVPD des pages `0x80/0x83` avec ABI et page de réponse concordante.
+- **NVMe Namespace** : les mutations NGUID/EUI64 sont retirées du dispatcher. Une réponse namespace-shaped reste intégralement inchangée.
+- **Miniport / Inquiry Data** : `IOCTL_SCSI_MINIPORT` et `IOCTL_SCSI_GET_INQUIRY_DATA` retournent `TAG_NONE` et ne sont plus dispatchés vers un patch, faute de CDB standard vérifiable. Les helpers publics historiques restent présents mais ne sont plus appelés par ce dispatcher.
+- **Propriété 57** : minimum de 264 octets, `Version`/`Size` bornés, terminateur dans les 128 WCHAR et UTF-16LE valide, sans surrogate isolé. Discovery applique les mêmes exigences et retourne `MALFORMED` sinon.
+- **Discovery** : toute observation SMBIOS ou stockage `MALFORMED` rend la collecte incomplète et le vrai orchestrateur CLI sort avec le code `2`. `MISSING_PARSER` reste non fatal.
+- **Publication JSON** : écriture UTF-8 sans BOM dans un fichier temporaire aléatoire du même répertoire, `Write`, `Flush`, fermeture/`Dispose`, puis `File.Move` sans remplacement. Les échecs `Write`/`Flush`/`Dispose`, les collisions et les erreurs de chemin ne publient pas de final partiel, nettoient le temporaire et exposent seulement `IOException("Discovery report could not be written")`, sans chemin ni message interne.
+
+### Preuves RED puis GREEN
+
+- RED SMBIOS : Type 0 acceptait une longueur `0x09` insuffisante pour la structure typée ; un Type 1 de longueur 8 fabriquait un UUID à partir des chaînes. Les tests correspondants passent après correction avec canaris.
+- RED WDM : dix scénarios ont démontré des tags indus, une mutation namespace et l'acceptation d'UTF-16 invalide. Les 25 tests `win_disk_patch::tests` passent après correction et restent inclus dans la suite complète.
+- RED Discovery : propriété 57 tronquée ou UTF-16 invalide acceptée, `MALFORMED` non propagé, pannes `Write`/`Flush`/`Dispose` laissant des finals/temporaires et divulguant des canaris, vrai CLI `MALFORMED` sortant `0` au lieu de `2`. Tous ces scénarios passent après correction.
+- `cargo test --target x86_64-pc-windows-msvc` : **170/170** — **144 unitaires + 26 intégration**, aucun ignoré ni échec.
+- `python tests/driver_lifetime_tests.py` : **3/3**.
+- `python tests/install_sh_tests.py` : **9/9**, commandes système simulées.
+- `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/discovery_tests.ps1` : **OK**, y compris fixtures, fournisseurs simulés, vraie orchestration CLI, codes `0/1/2`, confidentialité, collision et pannes de stream. Aucun fournisseur matériel réel n'est appelé par ces scénarios.
+- Formatage ciblé des quatre fichiers Rust modifiés et `git diff --check` : **OK**.
+- `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings -A clippy::octal-escapes -A clippy::missing-safety-doc` : **OK**. Sans ces deux exclusions, Clippy reste bloqué par six diagnostics préexistants : quatre `octal_escapes` dans d'anciennes fixtures et deux `missing_safety_doc` dans `spoof_net.rs`, hors périmètre de cette revue.
+
+### Limites explicites
+
+- Aucun pilote n'a été installé, chargé ou exécuté ; aucun vrai disque, firmware ou périphérique n'a été interrogé. Aucun contournement Windows n'a été effectué.
+- Aucune validation QEMU/OVMF, VM Windows ou Driver Verifier n'est annoncée. Les tests hôtes et les fixtures ne prouvent ni la couverture firmware/contrôleur, ni l'absence de crash ou de fuite noyau.
+- Les requêtes miniport/get-inquiry ne sont pas interceptées et Identify Namespace n'est pas modifié. Les variantes ATA/SCSI `*_DIRECT` restent transmises sans patch dédié.
+- Le mode `discover` reste strictement en lecture seule ; les commandes PassThrough/SMART actives restent `NOT_PROBED`.

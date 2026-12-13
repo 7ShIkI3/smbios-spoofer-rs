@@ -543,81 +543,120 @@ impl SmbiosStruct {
         unsafe { &*self.ptr.header }
     }
 
-    /// Accède au Type 0 (BIOS Information).
+    /// Vérifie que la partie formatée complète est présente avant toute lecture typée.
+    fn has_formatted_len(&self, required: usize) -> bool {
+        self.header_length() >= required && self.structure_len >= required
+    }
+
+    /// Lit un octet de la partie formatée sans jamais atteindre les chaînes.
+    pub(crate) fn formatted_byte(&self, offset: usize) -> Option<u8> {
+        if !self.has_formatted_len(offset.saturating_add(1)) {
+            return None;
+        }
+        // SAFETY: `offset + 1` est borné par la partie formatée validée.
+        Some(unsafe { *self.ptr.raw.add(offset) })
+    }
+
+    /// Lit un entier little-endian de la partie formatée sans dépasser celle-ci.
+    pub(crate) fn formatted_u16(&self, offset: usize) -> Option<u16> {
+        let lo = self.formatted_byte(offset)? as u16;
+        let hi = self.formatted_byte(offset.checked_add(1)?)? as u16;
+        Some(lo | (hi << 8))
+    }
+
+    /// Accède au Type 0 seulement si toute la structure C est représentée.
     pub fn as_type0(&self) -> Option<&SmbiosType0> {
-        if self.type_ == SMBIOS_TYPE_BIOS && self.header_length() >= 0x09 {
+        if self.type_ == SMBIOS_TYPE_BIOS
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType0>())
+        {
             unsafe { Some(&*self.ptr.type0) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 1 (System).
+    /// Accède au Type 1 seulement si toute la structure C est représentée.
     pub fn as_type1(&self) -> Option<&SmbiosType1> {
-        if self.type_ == SMBIOS_TYPE_SYSTEM && self.header_length() >= 0x08 {
+        if self.type_ == SMBIOS_TYPE_SYSTEM
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType1>())
+        {
             unsafe { Some(&*self.ptr.type1) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 2 (Baseboard).
+    /// Accède au Type 2 seulement si toute la structure C est représentée.
     pub fn as_type2(&self) -> Option<&SmbiosType2> {
-        if self.type_ == SMBIOS_TYPE_BASEBOARD && self.header_length() >= 0x08 {
+        if self.type_ == SMBIOS_TYPE_BASEBOARD
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType2>())
+        {
             unsafe { Some(&*self.ptr.type2) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 3 (Chassis).
+    /// Accède au Type 3 seulement si toute la structure C est représentée.
     pub fn as_type3(&self) -> Option<&SmbiosType3> {
-        if self.type_ == SMBIOS_TYPE_ENCLOSURE && self.header_length() >= 0x09 {
+        if self.type_ == SMBIOS_TYPE_ENCLOSURE
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType3>())
+        {
             unsafe { Some(&*self.ptr.type3) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 4 (Processor).
+    /// Accède au Type 4 seulement si toute la structure C est représentée.
     pub fn as_type4(&self) -> Option<&SmbiosType4> {
-        if self.type_ == SMBIOS_TYPE_PROCESSOR && self.header_length() >= 0x21 {
+        if self.type_ == SMBIOS_TYPE_PROCESSOR
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType4>())
+        {
             unsafe { Some(&*self.ptr.type4) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 11 (OEM Strings).
+    /// Accède au Type 11 seulement si toute la structure C est représentée.
     pub fn as_type11(&self) -> Option<&SmbiosType11> {
-        if self.type_ == SMBIOS_TYPE_OEM_STRINGS && self.header_length() >= 0x05 {
+        if self.type_ == SMBIOS_TYPE_OEM_STRINGS
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType11>())
+        {
             unsafe { Some(&*self.ptr.type11) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 17 (Memory Device / RAM).
+    /// Accède au Type 17 seulement si toute la structure C est représentée.
     pub fn as_type17(&self) -> Option<&SmbiosType17> {
-        if self.type_ == SMBIOS_TYPE_MEMORY_DEVICE && self.header_length() >= 0x19 {
+        if self.type_ == SMBIOS_TYPE_MEMORY_DEVICE
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType17>())
+        {
             unsafe { Some(&*self.ptr.type17) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 22 (Portable Battery).
+    /// Accède au Type 22 seulement si toute la structure C est représentée.
     pub fn as_type22(&self) -> Option<&SmbiosType22> {
-        if self.type_ == SMBIOS_TYPE_PORTABLE_BATTERY && self.header_length() >= 0x0A {
+        if self.type_ == SMBIOS_TYPE_PORTABLE_BATTERY
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType22>())
+        {
             unsafe { Some(&*self.ptr.type22) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 39 (System Power Supply).
+    /// Accède au Type 39 seulement si toute la structure C est représentée.
     pub fn as_type39(&self) -> Option<&SmbiosType39> {
-        if self.type_ == SMBIOS_TYPE_POWER_SUPPLY && self.header_length() >= 0x0A {
+        if self.type_ == SMBIOS_TYPE_POWER_SUPPLY
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType39>())
+        {
             unsafe { Some(&*self.ptr.type39) }
         } else {
             None
@@ -994,6 +1033,51 @@ mod tests {
         buf[pos + 5] = 0;
 
         buf
+    }
+
+    fn structure_with_canary_strings(type_: u8, formatted_len: usize) -> Vec<u8> {
+        let mut bytes = vec![0xA5u8; formatted_len + 24];
+        bytes[0] = type_;
+        bytes[1] = formatted_len as u8;
+        bytes[formatted_len..formatted_len + 16].copy_from_slice(b"CANARY-UUID-FLD!");
+        bytes[formatted_len + 16] = 0;
+        bytes[formatted_len + 17] = 0;
+        bytes
+    }
+
+    #[test]
+    fn test_typed_accessors_require_the_complete_declared_structure() {
+        macro_rules! assert_full_structure_required {
+            ($type_:expr, $method:ident, $struct_:ty) => {{
+                let full_len = core::mem::size_of::<$struct_>();
+                let short_bytes = structure_with_canary_strings($type_, full_len - 1);
+                let short = unsafe {
+                    SmbiosStruct::from_raw(short_bytes.as_ptr(), short_bytes.len()).unwrap()
+                };
+                assert!(
+                    short.$method().is_none(),
+                    "type {} accessor must reject formatted length {:#x}",
+                    $type_,
+                    full_len - 1
+                );
+
+                let full_bytes = structure_with_canary_strings($type_, full_len);
+                let full = unsafe {
+                    SmbiosStruct::from_raw(full_bytes.as_ptr(), full_bytes.len()).unwrap()
+                };
+                assert!(full.$method().is_some());
+            }};
+        }
+
+        assert_full_structure_required!(SMBIOS_TYPE_BIOS, as_type0, SmbiosType0);
+        assert_full_structure_required!(SMBIOS_TYPE_SYSTEM, as_type1, SmbiosType1);
+        assert_full_structure_required!(SMBIOS_TYPE_BASEBOARD, as_type2, SmbiosType2);
+        assert_full_structure_required!(SMBIOS_TYPE_ENCLOSURE, as_type3, SmbiosType3);
+        assert_full_structure_required!(SMBIOS_TYPE_PROCESSOR, as_type4, SmbiosType4);
+        assert_full_structure_required!(SMBIOS_TYPE_OEM_STRINGS, as_type11, SmbiosType11);
+        assert_full_structure_required!(SMBIOS_TYPE_MEMORY_DEVICE, as_type17, SmbiosType17);
+        assert_full_structure_required!(SMBIOS_TYPE_PORTABLE_BATTERY, as_type22, SmbiosType22);
+        assert_full_structure_required!(SMBIOS_TYPE_POWER_SUPPLY, as_type39, SmbiosType39);
     }
 
     #[test]

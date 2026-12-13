@@ -104,7 +104,7 @@ function ConvertTo-SmbiosInventory([byte[]]$RawBytes) {
 }
 
 function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string]$Device = "") {
-    $minimum = @{ 0=40; 2=12; 3=20; 49=48; 50=48; 56=12; 57=16; 67=48; 68=48 }
+    $minimum = @{ 0=40; 2=12; 3=20; 49=48; 50=48; 56=12; 57=264; 67=48; 68=48 }
     if (-not $minimum.ContainsKey([int]$PropertyId)) {
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "UNSUPPORTED" -Reason "Property is outside the discovery allowlist" -RawBytes $Buffer
     }
@@ -149,6 +149,25 @@ function Get-ObservedStorageFormat([uint32]$PropertyId, [byte[]]$Buffer, [string
         $format = $formats[[int]$PropertyId]
         if ($headerReason) {
             return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason $headerReason -RawBytes $Buffer
+        }
+        if ($PropertyId -eq 57) {
+            $terminator = -1
+            for ($i = 0; $i -lt 128; $i++) {
+                $offset = 8 + ($i * 2)
+                if ($Buffer[$offset] -eq 0 -and $Buffer[$offset + 1] -eq 0) {
+                    $terminator = $offset
+                    break
+                }
+            }
+            if ($terminator -lt 0) {
+                return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason "Adapter serial number has no in-bounds UTF-16 terminator" -RawBytes $Buffer
+            }
+            try {
+                $utf16 = [System.Text.UnicodeEncoding]::new($false, $true, $true)
+                $null = $utf16.GetString($Buffer, 8, $terminator - 8)
+            } catch [System.Text.DecoderFallbackException] {
+                return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "MALFORMED" -ObservedFormat $format -Reason "Adapter serial number contains invalid UTF-16" -RawBytes $Buffer
+            }
         }
         return New-DiscoveryObservation -Domain "STORAGE" -Device $Device -Property $PropertyId -ParserStatus "SUPPORTED" -ObservedFormat $format -Reason "Recognized bounded descriptor" -RawBytes $Buffer
     }
@@ -282,24 +301,51 @@ function Read-StoragePropertyInventory {
     } catch { return [pscustomobject]@{ Status="UNAVAILABLE"; RawBytes=@(); Reason="Storage property is unavailable" } }
 }
 
-function Write-DiscoveryReport([pscustomobject]$Report, [string]$Path) {
+function Write-DiscoveryReport {
+    param(
+        [pscustomobject]$Report,
+        [string]$Path,
+        [scriptblock]$StreamFactory = $null
+    )
     if ([string]::IsNullOrWhiteSpace($Path)) { return }
-    $full = [System.IO.Path]::GetFullPath($Path)
-    $parent = Split-Path -Parent $full
-    if (-not [System.IO.Directory]::Exists($parent)) {
-        throw [System.IO.DirectoryNotFoundException]::new("Discovery report directory does not exist")
-    }
-    $json = $Report | ConvertTo-Json -Depth 8
+    $temp = $null
     $stream = $null
-    $writer = $null
     try {
-        $stream = [System.IO.FileStream]::new($full, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-        $writer = [System.IO.StreamWriter]::new($stream, (New-Object System.Text.UTF8Encoding($false)))
-        $writer.Write($json)
-    } catch [System.IO.IOException] {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $parent = [System.IO.Path]::GetDirectoryName($full)
+        if ([string]::IsNullOrEmpty($parent) -or -not [System.IO.Directory]::Exists($parent)) {
+            throw [System.IO.DirectoryNotFoundException]::new("Discovery report directory does not exist")
+        }
+        $json = $Report | ConvertTo-Json -Depth 8
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($json)
+        $temp = Join-Path $parent (".{0}.{1}.tmp" -f [System.IO.Path]::GetFileName($full), [guid]::NewGuid().ToString("N"))
+        if ($StreamFactory) {
+            $stream = & $StreamFactory $temp
+        } else {
+            $stream = [System.IO.FileStream]::new($temp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        }
+        if ($null -eq $stream) { throw [System.IO.IOException]::new("Discovery report stream is unavailable") }
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        $stream.Dispose()
+        $stream = $null
+        [System.IO.File]::Move($temp, $full)
+        $temp = $null
+    } catch {
+        if ($stream) {
+            try { $stream.Dispose() } catch { }
+            $stream = $null
+        }
+        if ($temp) {
+            try {
+                if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+            } catch { }
+        }
         throw [System.IO.IOException]::new("Discovery report could not be written")
     } finally {
-        if ($writer) { $writer.Dispose() } elseif ($stream) { $stream.Dispose() }
+        if ($stream) {
+            try { $stream.Dispose() } catch { }
+        }
     }
 }
 
@@ -315,7 +361,10 @@ function Invoke-MultiPcDiscovery {
     try {
         $smbios = & $SmbiosProvider
         if ($smbios.Status -eq "OBSERVED") {
-            @(ConvertTo-SmbiosInventory -RawBytes $smbios.RawBytes) | ForEach-Object { $observations.Add($_) }
+            foreach ($observation in @(ConvertTo-SmbiosInventory -RawBytes $smbios.RawBytes)) {
+                $observations.Add($observation)
+                if ($observation.parser_status -eq "MALFORMED") { $incomplete = $true }
+            }
         } else {
             $incomplete = $true
             $status = $(if ($smbios.Status -in @("ACCESS_DENIED", "UNAVAILABLE", "UNSUPPORTED")) { [string]$smbios.Status } else { "UNAVAILABLE" })
@@ -346,7 +395,9 @@ function Invoke-MultiPcDiscovery {
             try {
                 $native = & $PropertyProvider $diskPath ([uint32]$propertyId)
                 if ($native.Status -eq "OBSERVED") {
-                    $observations.Add((Get-ObservedStorageFormat -PropertyId ([uint32]$propertyId) -Buffer $native.RawBytes -Device $diskPath))
+                    $observation = Get-ObservedStorageFormat -PropertyId ([uint32]$propertyId) -Buffer $native.RawBytes -Device $diskPath
+                    $observations.Add($observation)
+                    if ($observation.parser_status -eq "MALFORMED") { $incomplete = $true }
                 } else {
                     $status = $(if ($native.Status -in @("ACCESS_DENIED", "UNAVAILABLE", "UNSUPPORTED")) { [string]$native.Status } else { "UNAVAILABLE" })
                     if ($status -in @("ACCESS_DENIED", "UNAVAILABLE")) { $incomplete = $true }
