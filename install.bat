@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableDelayedExpansion
-title EFI SMBIOS Spoofer v0.2.1 - Automatic Installer
+title EFI SMBIOS Spoofer v0.2.2 - Automatic Installer
 
 :: Se placer dans le dossier du script
 cd /d "%~dp0"
@@ -13,7 +13,7 @@ if not "%~1"=="" (
 
 echo.
 echo   ======================================================================
-echo     EFI SMBIOS SPOOFER v0.2.1 -- Menu d'Installation Automatique
+echo     EFI SMBIOS SPOOFER v0.2.2 -- Menu d'Installation Automatique
 echo   ======================================================================
 echo.
 echo     [1] Installer completement (Build + ESP + BootOrder UEFI auto)

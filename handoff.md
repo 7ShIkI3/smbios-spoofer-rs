@@ -1,4 +1,4 @@
-# Handoff — `smbios-spoofer-rs` v0.2.1 (UEFI Pre-Boot + Windows Ring 0 Disk Filter)
+# Handoff — `smbios-spoofer-rs` v0.2.2 (UEFI Pre-Boot + Windows Ring 0 Disk Filter)
 
 **Date** : 2026-11-11  
 **Dépôt** : `C:\Users\rapha\Documents\Projets\smbios\smbios-spoofer-rs` (`origin/main` @ `2c07ed2`)  
@@ -44,7 +44,7 @@
 
 3. **Qualité & Vérification** :
    - **Suite complète de tests unitaires & d'intégration** (`cargo test --target x86_64-pc-windows-msvc`, 0 warning `cargo clippy -- -D warnings` sur les 2 crates UEFI et WDM) couvrant les patchs SMBIOS, NVRAM `v9`, et toutes les structures IOCTL disque (`src/win_disk_patch.rs`).
-   - **Hardening Ring 0 & UEFI (v0.2.1)** :
+   - **Hardening Ring 0 & UEFI (v0.2.2)** :
      - Correction `StorageAdapterSerialNumberProperty` (`57` au lieu de `56`, empêchant toute corruption de `StorageDeviceManagementStatus.Health`).
      - Protection Intel RST VMD (`iaStorVD.sys`) sur `PropertyId = 50` (Identify Namespace `CNS=0` : préservation de `NSZE`/`NCAP`/`NUSE`, mutation déterministe `NGUID`/`EUI64`).
      - Normalisation unifiée de la longueur de série (17 chars) entre `Win32_DiskDrive`, `Get-PhysicalDisk`, `DEVICEMAP\Scsi` et `DeviceIoControl`.

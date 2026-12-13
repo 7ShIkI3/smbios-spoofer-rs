@@ -70,7 +70,7 @@ $SystemDriverPath     = "$env:SystemRoot\System32\drivers\smbios-disk-filter.sys
 function Write-Banner {
     Write-Host ""
     Write-Host "  ======================================================================" -ForegroundColor Cyan
-    Write-Host "    EFI SMBIOS SPOOFER v0.2.1 -- Automatic Installer & Boot Manager" -ForegroundColor Yellow
+    Write-Host "    EFI SMBIOS SPOOFER v0.2.2 -- Automatic Installer & Boot Manager" -ForegroundColor Yellow
     Write-Host "    SMBIOS 2.x & 3.0 | Type 0/1/2/3/4/11/17 (RAM) + NVMe/SATA Disk Spoof" -ForegroundColor Gray
     Write-Host "  ======================================================================" -ForegroundColor Cyan
     Write-Host ""

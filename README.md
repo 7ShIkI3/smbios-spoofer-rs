@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/releases"><img src="https://img.shields.io/badge/version-0.2.1-blue.svg?style=for-the-badge&logo=git" alt="Version 0.2.1"></a>
+  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/releases"><img src="https://img.shields.io/badge/version-0.2.2-blue.svg?style=for-the-badge&logo=git" alt="Version 0.2.2"></a>
   <a href="https://rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange.svg?style=for-the-badge&logo=rust" alt="Rust 1.85+"></a>
   <a href="https://uefi.org"><img src="https://img.shields.io/badge/UEFI%20%2B%20WDM-x86__64-2ea44f.svg?style=for-the-badge&logo=windows" alt="UEFI + WDM x86_64"></a>
   <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/actions"><img src="https://github.com/7ShIkI3/smbios-spoofer-rs/actions/workflows/ci.yml/badge.svg" alt="Build and test status"></a>
@@ -91,7 +91,7 @@ Because once `winload.efi` calls `ExitBootServices()`, UEFI protocols cease to e
 
 ## 🚀 Comparison: Original C vs. Rust Bare-Metal + Ring 0 Edition
 
-| Capability | Original C/EDK2 ([Acrozi](https://github.com/Acrozi/SmbiosChanger)) | `smbios-spoofer-rs` (`v0.2.1`) |
+| Capability | Original C/EDK2 ([Acrozi](https://github.com/Acrozi/SmbiosChanger)) | `smbios-spoofer-rs` (`v0.2.2`) |
 | :--- | :---: | :---: |
 | **Language & Safety** | C / EDK2 (raw pointer arithmetic) | **Rust (`#![no_std]`, `uefi 0.39` + WDM Ring 0)** |
 | **Installation** | ❌ Manual (requires paid/third-party EasyUEFI) | **✅ 100% Automated (`install.bat` / `install.ps1`)** |
