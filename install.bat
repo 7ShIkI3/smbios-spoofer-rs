@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableDelayedExpansion
-title EFI SMBIOS Spoofer v0.2.0 - Automatic Installer
+title EFI SMBIOS Spoofer v0.2.2 - Automatic Installer
 
 :: Se placer dans le dossier du script
 cd /d "%~dp0"
@@ -13,12 +13,12 @@ if not "%~1"=="" (
 
 echo.
 echo   ======================================================================
-echo     EFI SMBIOS SPOOFER v0.2.0 -- Menu d'Installation Automatique
+echo     EFI SMBIOS SPOOFER v0.2.2 -- Menu d'Installation Automatique
 echo   ======================================================================
 echo.
 echo     [1] Installer completement (Build + ESP + BootOrder UEFI auto)
 echo     [2] Installer avec Spoof MAC actif (--features spoof-mac)
-echo     [3] Installer en mode furtif Headless (--features headless,spoof-mac)
+echo     [3] Installer en mode Headless (--features headless,spoof-mac)
 echo     [4] Verifier le statut actuel / Comparer les IDs SMBIOS (Status)
 echo     [5] Compiler uniquement le binaire .efi (Build-Only)
 echo     [6] Reinitialiser le profil de spoof (Reset Profile)

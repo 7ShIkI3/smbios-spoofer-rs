@@ -5,6 +5,7 @@ EXPORTS
     IoDetachDevice
     IoGetDeviceObjectPointer
     IoAttachDeviceToDeviceStackSafe
+    IoSetCompletionRoutineEx
     IofCallDriver
     IofCompleteRequest
     PoCallDriver

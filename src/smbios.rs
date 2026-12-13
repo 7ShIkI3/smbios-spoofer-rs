@@ -196,7 +196,7 @@ pub fn update_uuid_via_protocol(_uuid_mixed_endian: &[u8; 16]) -> bool {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct SmbiosEntry {
-    pub anchor_string: [u8; 4],       // "_SM_"
+    pub anchor_string: [u8; 4], // "_SM_"
     pub checksum: u8,
     pub length: u8,
     pub major_version: u8,
@@ -217,9 +217,9 @@ pub struct SmbiosEntry {
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct Smbios3Entry {
-    pub anchor_string: [u8; 5],        // "_SM3_"
-    pub checksum: u8,                  // Checksum de l'entry point (somme = 0)
-    pub length: u8,                    // Longueur de l'entry point (24 octets = 0x18)
+    pub anchor_string: [u8; 5], // "_SM3_"
+    pub checksum: u8,           // Checksum de l'entry point (somme = 0)
+    pub length: u8,             // Longueur de l'entry point (24 octets = 0x18)
     pub major_version: u8,
     pub minor_version: u8,
     pub docrev: u8,
@@ -334,8 +334,8 @@ pub struct SmbiosHeader {
 #[repr(C, packed)]
 pub struct SmbiosType0 {
     pub header: SmbiosHeader,
-    pub vendor: u8,            // Index de chaîne (0x04)
-    pub bios_version: u8,      // Index de chaîne (0x05)
+    pub vendor: u8,       // Index de chaîne (0x04)
+    pub bios_version: u8, // Index de chaîne (0x05)
     pub bios_start_segment: u16,
     pub bios_release_date: u8, // Index de chaîne (0x08)
     pub bios_rom_size: u8,
@@ -374,18 +374,18 @@ pub struct SmbiosType2 {
 #[repr(C, packed)]
 pub struct SmbiosType3 {
     pub header: SmbiosHeader,
-    pub manufacturer: u8,       // Index chaîne (0x04)
-    pub enclosure_type: u8,     // (0x05)
-    pub version: u8,            // Index chaîne (0x06)
-    pub serial_number: u8,      // Index chaîne (0x07) ← SPOOF
-    pub asset_tag: u8,          // Index chaîne (0x08) ← SPOOF
-    pub boot_up_state: u8,      // (0x09)
-    pub power_supply_state: u8, // (0x0A)
-    pub thermal_state: u8,      // (0x0B)
-    pub security_status: u8,    // (0x0C)
-    pub oem_defined: u32,       // (0x0D..0x10)
-    pub height: u8,             // (0x11)
-    pub number_power_cords: u8, // (0x12)
+    pub manufacturer: u8,                    // Index chaîne (0x04)
+    pub enclosure_type: u8,                  // (0x05)
+    pub version: u8,                         // Index chaîne (0x06)
+    pub serial_number: u8,                   // Index chaîne (0x07) ← SPOOF
+    pub asset_tag: u8,                       // Index chaîne (0x08) ← SPOOF
+    pub boot_up_state: u8,                   // (0x09)
+    pub power_supply_state: u8,              // (0x0A)
+    pub thermal_state: u8,                   // (0x0B)
+    pub security_status: u8,                 // (0x0C)
+    pub oem_defined: u32,                    // (0x0D..0x10)
+    pub height: u8,                          // (0x11)
+    pub number_power_cords: u8,              // (0x12)
     pub contained_element_count: u8,         // (0x13)
     pub contained_element_record_length: u8, // (0x14)
 }
@@ -426,56 +426,56 @@ pub struct SmbiosType11 {
 /// et `part_number` (0x1A) de chaque barrette RAM installée.
 #[repr(C, packed)]
 pub struct SmbiosType17 {
-    pub header: SmbiosHeader,                   // 0x00..0x03
-    pub physical_memory_array_handle: u16,      // 0x04..0x05
-    pub memory_error_information_handle: u16,   // 0x06..0x07
-    pub total_width: u16,                       // 0x08..0x09
-    pub data_width: u16,                        // 0x0A..0x0B
-    pub size: u16,                              // 0x0C..0x0D (0 = slot vide)
-    pub form_factor: u8,                        // 0x0E
-    pub device_set: u8,                         // 0x0F
-    pub device_locator: u8,                     // 0x10 (Index chaîne)
-    pub bank_locator: u8,                       // 0x11 (Index chaîne)
-    pub memory_type: u8,                        // 0x12
-    pub type_detail: u16,                       // 0x13..0x14
-    pub speed: u16,                             // 0x15..0x16
-    pub manufacturer: u8,                       // 0x17 (Index chaîne)
-    pub serial_number: u8,                      // 0x18 (Index chaîne ← SPOOF)
-    pub asset_tag: u8,                          // 0x19 (Index chaîne ← SPOOF)
-    pub part_number: u8,                        // 0x1A (Index chaîne)
+    pub header: SmbiosHeader,                 // 0x00..0x03
+    pub physical_memory_array_handle: u16,    // 0x04..0x05
+    pub memory_error_information_handle: u16, // 0x06..0x07
+    pub total_width: u16,                     // 0x08..0x09
+    pub data_width: u16,                      // 0x0A..0x0B
+    pub size: u16,                            // 0x0C..0x0D (0 = slot vide)
+    pub form_factor: u8,                      // 0x0E
+    pub device_set: u8,                       // 0x0F
+    pub device_locator: u8,                   // 0x10 (Index chaîne)
+    pub bank_locator: u8,                     // 0x11 (Index chaîne)
+    pub memory_type: u8,                      // 0x12
+    pub type_detail: u16,                     // 0x13..0x14
+    pub speed: u16,                           // 0x15..0x16
+    pub manufacturer: u8,                     // 0x17 (Index chaîne)
+    pub serial_number: u8,                    // 0x18 (Index chaîne ← SPOOF)
+    pub asset_tag: u8,                        // 0x19 (Index chaîne ← SPOOF)
+    pub part_number: u8,                      // 0x1A (Index chaîne)
 }
 
 /// Type 22 : Portable Battery (batterie PC portable)
 #[repr(C, packed)]
 pub struct SmbiosType22 {
-    pub header: SmbiosHeader,             // 0x00..0x03
-    pub location: u8,                     // 0x04 (Index chaîne)
-    pub manufacturer: u8,                 // 0x05 (Index chaîne)
-    pub manufacture_date: u8,             // 0x06 (Index chaîne)
-    pub serial_number: u8,                // 0x07 (Index chaîne ← SPOOF)
-    pub device_name: u8,                  // 0x08 (Index chaîne)
-    pub device_chemistry: u8,             // 0x09 (Enum)
-    pub design_capacity: u16,             // 0x0A..0x0B
-    pub design_voltage: u16,              // 0x0C..0x0D
-    pub sbds_version_number: u8,          // 0x0E (Index chaîne)
-    pub maximum_error: u8,                // 0x0F
-    pub sbds_serial_number: u16,          // 0x10..0x11 (Valeur binaire 16-bit ← SPOOF)
-    pub sbds_manufacture_date: u16,       // 0x12..0x13
-    pub sbds_device_chemistry: u8,        // 0x14 (Index chaîne)
+    pub header: SmbiosHeader,       // 0x00..0x03
+    pub location: u8,               // 0x04 (Index chaîne)
+    pub manufacturer: u8,           // 0x05 (Index chaîne)
+    pub manufacture_date: u8,       // 0x06 (Index chaîne)
+    pub serial_number: u8,          // 0x07 (Index chaîne ← SPOOF)
+    pub device_name: u8,            // 0x08 (Index chaîne)
+    pub device_chemistry: u8,       // 0x09 (Enum)
+    pub design_capacity: u16,       // 0x0A..0x0B
+    pub design_voltage: u16,        // 0x0C..0x0D
+    pub sbds_version_number: u8,    // 0x0E (Index chaîne)
+    pub maximum_error: u8,          // 0x0F
+    pub sbds_serial_number: u16,    // 0x10..0x11 (Valeur binaire 16-bit ← SPOOF)
+    pub sbds_manufacture_date: u16, // 0x12..0x13
+    pub sbds_device_chemistry: u8,  // 0x14 (Index chaîne)
 }
 
 /// Type 39 : System Power Supply (alimentation système / serveur / desktop)
 #[repr(C, packed)]
 pub struct SmbiosType39 {
-    pub header: SmbiosHeader,             // 0x00..0x03
-    pub power_unit_group: u8,             // 0x04
-    pub location: u8,                     // 0x05 (Index chaîne)
-    pub device_name: u8,                  // 0x06 (Index chaîne)
-    pub manufacturer: u8,                 // 0x07 (Index chaîne)
-    pub serial_number: u8,                // 0x08 (Index chaîne ← SPOOF)
-    pub asset_tag_number: u8,             // 0x09 (Index chaîne ← SPOOF)
-    pub model_part_number: u8,            // 0x0A (Index chaîne)
-    pub revision_level: u8,               // 0x0B (Index chaîne)
+    pub header: SmbiosHeader,  // 0x00..0x03
+    pub power_unit_group: u8,  // 0x04
+    pub location: u8,          // 0x05 (Index chaîne)
+    pub device_name: u8,       // 0x06 (Index chaîne)
+    pub manufacturer: u8,      // 0x07 (Index chaîne)
+    pub serial_number: u8,     // 0x08 (Index chaîne ← SPOOF)
+    pub asset_tag_number: u8,  // 0x09 (Index chaîne ← SPOOF)
+    pub model_part_number: u8, // 0x0A (Index chaîne)
+    pub revision_level: u8,    // 0x0B (Index chaîne)
 }
 
 // ─── Union pour naviguer les structures ────────────────────────────────────
@@ -500,21 +500,24 @@ pub union SmbiosStructPtr {
 pub struct SmbiosStruct {
     pub(crate) ptr: SmbiosStructPtr,
     pub type_: u8,
+    structure_len: usize,
 }
 
 impl SmbiosStruct {
-    /// Crée depuis un pointeur brut.
+    /// Crée depuis un pointeur brut et la longueur totale validée de la structure.
     ///
     /// # Safety
-    /// L'appelant doit s'assurer que `ptr` pointe vers une structure SMBIOS valide.
-    pub unsafe fn from_raw(ptr: *const u8) -> Option<Self> {
-        if ptr.is_null() {
+    /// L'appelant doit s'assurer que `ptr` pointe vers `structure_len` octets lisibles
+    /// appartenant à la même structure SMBIOS.
+    pub unsafe fn from_raw(ptr: *const u8, structure_len: usize) -> Option<Self> {
+        if ptr.is_null() || structure_len < core::mem::size_of::<SmbiosHeader>() {
             return None;
         }
         let type_ = unsafe { (*ptr.cast::<SmbiosHeader>()).type_ };
         Some(Self {
             ptr: SmbiosStructPtr { raw: ptr },
             type_,
+            structure_len,
         })
     }
 
@@ -522,6 +525,11 @@ impl SmbiosStruct {
     pub fn header_length(&self) -> usize {
         // SAFETY: `self.ptr.header` est valide tant que `SmbiosStruct` est valide
         unsafe { (*self.ptr.header).length as usize }
+    }
+
+    /// Longueur totale validée de la structure, chaînes et double NUL inclus.
+    pub fn structure_length(&self) -> usize {
+        self.structure_len
     }
 
     /// Identifiant unique (handle) de la structure SMBIOS.
@@ -535,81 +543,120 @@ impl SmbiosStruct {
         unsafe { &*self.ptr.header }
     }
 
-    /// Accède au Type 0 (BIOS Information).
+    /// Vérifie que la partie formatée complète est présente avant toute lecture typée.
+    fn has_formatted_len(&self, required: usize) -> bool {
+        self.header_length() >= required && self.structure_len >= required
+    }
+
+    /// Lit un octet de la partie formatée sans jamais atteindre les chaînes.
+    pub(crate) fn formatted_byte(&self, offset: usize) -> Option<u8> {
+        if !self.has_formatted_len(offset.saturating_add(1)) {
+            return None;
+        }
+        // SAFETY: `offset + 1` est borné par la partie formatée validée.
+        Some(unsafe { *self.ptr.raw.add(offset) })
+    }
+
+    /// Lit un entier little-endian de la partie formatée sans dépasser celle-ci.
+    pub(crate) fn formatted_u16(&self, offset: usize) -> Option<u16> {
+        let lo = self.formatted_byte(offset)? as u16;
+        let hi = self.formatted_byte(offset.checked_add(1)?)? as u16;
+        Some(lo | (hi << 8))
+    }
+
+    /// Accède au Type 0 seulement si toute la structure C est représentée.
     pub fn as_type0(&self) -> Option<&SmbiosType0> {
-        if self.type_ == SMBIOS_TYPE_BIOS && self.header_length() >= 0x09 {
+        if self.type_ == SMBIOS_TYPE_BIOS
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType0>())
+        {
             unsafe { Some(&*self.ptr.type0) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 1 (System).
+    /// Accède au Type 1 seulement si toute la structure C est représentée.
     pub fn as_type1(&self) -> Option<&SmbiosType1> {
-        if self.type_ == SMBIOS_TYPE_SYSTEM && self.header_length() >= 0x08 {
+        if self.type_ == SMBIOS_TYPE_SYSTEM
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType1>())
+        {
             unsafe { Some(&*self.ptr.type1) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 2 (Baseboard).
+    /// Accède au Type 2 seulement si toute la structure C est représentée.
     pub fn as_type2(&self) -> Option<&SmbiosType2> {
-        if self.type_ == SMBIOS_TYPE_BASEBOARD && self.header_length() >= 0x08 {
+        if self.type_ == SMBIOS_TYPE_BASEBOARD
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType2>())
+        {
             unsafe { Some(&*self.ptr.type2) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 3 (Chassis).
+    /// Accède au Type 3 seulement si toute la structure C est représentée.
     pub fn as_type3(&self) -> Option<&SmbiosType3> {
-        if self.type_ == SMBIOS_TYPE_ENCLOSURE && self.header_length() >= 0x09 {
+        if self.type_ == SMBIOS_TYPE_ENCLOSURE
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType3>())
+        {
             unsafe { Some(&*self.ptr.type3) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 4 (Processor).
+    /// Accède au Type 4 seulement si toute la structure C est représentée.
     pub fn as_type4(&self) -> Option<&SmbiosType4> {
-        if self.type_ == SMBIOS_TYPE_PROCESSOR && self.header_length() >= 0x21 {
+        if self.type_ == SMBIOS_TYPE_PROCESSOR
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType4>())
+        {
             unsafe { Some(&*self.ptr.type4) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 11 (OEM Strings).
+    /// Accède au Type 11 seulement si toute la structure C est représentée.
     pub fn as_type11(&self) -> Option<&SmbiosType11> {
-        if self.type_ == SMBIOS_TYPE_OEM_STRINGS && self.header_length() >= 0x05 {
+        if self.type_ == SMBIOS_TYPE_OEM_STRINGS
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType11>())
+        {
             unsafe { Some(&*self.ptr.type11) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 17 (Memory Device / RAM).
+    /// Accède au Type 17 seulement si toute la structure C est représentée.
     pub fn as_type17(&self) -> Option<&SmbiosType17> {
-        if self.type_ == SMBIOS_TYPE_MEMORY_DEVICE && self.header_length() >= 0x19 {
+        if self.type_ == SMBIOS_TYPE_MEMORY_DEVICE
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType17>())
+        {
             unsafe { Some(&*self.ptr.type17) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 22 (Portable Battery).
+    /// Accède au Type 22 seulement si toute la structure C est représentée.
     pub fn as_type22(&self) -> Option<&SmbiosType22> {
-        if self.type_ == SMBIOS_TYPE_PORTABLE_BATTERY && self.header_length() >= 0x0A {
+        if self.type_ == SMBIOS_TYPE_PORTABLE_BATTERY
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType22>())
+        {
             unsafe { Some(&*self.ptr.type22) }
         } else {
             None
         }
     }
 
-    /// Accède au Type 39 (System Power Supply).
+    /// Accède au Type 39 seulement si toute la structure C est représentée.
     pub fn as_type39(&self) -> Option<&SmbiosType39> {
-        if self.type_ == SMBIOS_TYPE_POWER_SUPPLY && self.header_length() >= 0x0A {
+        if self.type_ == SMBIOS_TYPE_POWER_SUPPLY
+            && self.has_formatted_len(core::mem::size_of::<SmbiosType39>())
+        {
             unsafe { Some(&*self.ptr.type39) }
         } else {
             None
@@ -629,27 +676,45 @@ impl SmbiosStruct {
 
 // ─── Navigation des tables SMBIOS ──────────────────────────────────────────
 
-/// Calcule la longueur totale d'une structure SMBIOS (partie formatée + chaînes + `\0\0`).
+/// Recherche le double NUL terminal sans jamais dépasser `max_len`.
+///
+/// Retourne la longueur totale de la structure, double NUL inclus.
 ///
 /// # Safety
-/// `ptr` doit pointer vers le début d'une structure SMBIOS valide.
-pub unsafe fn table_length(ptr: *const u8) -> usize {
-    let header = unsafe { &*ptr.cast::<SmbiosHeader>() };
-    let header_len = (header.length as usize).max(core::mem::size_of::<SmbiosHeader>());
-    let string_start = unsafe { ptr.add(header_len) };
-
-    // Parcourir la table de chaînes jusqu'au double null (\0\0), avec garde-fou anti-boucle infinie
-    let mut end = string_start;
-    let max_scan = 4096usize;
-    for _ in 0..max_scan {
-        if unsafe { *end == 0 && *end.add(1) == 0 } {
-            break;
-        }
-        end = unsafe { end.add(1) };
+/// `ptr` doit pointer vers `max_len` octets lisibles dans une même allocation.
+unsafe fn bounded_structure_length(
+    ptr: *const u8,
+    header_len: usize,
+    max_len: usize,
+) -> Option<usize> {
+    if ptr.is_null() || header_len < core::mem::size_of::<SmbiosHeader>() || header_len > max_len {
+        return None;
     }
 
-    // +2 pour inclure le double null terminal
-    unsafe { end.offset_from(ptr) as usize + 2 }
+    let mut offset = header_len;
+    while offset < max_len - 1 {
+        // SAFETY: `offset` et `offset + 1` sont strictement inférieurs à `max_len`.
+        if unsafe { *ptr.add(offset) == 0 && *ptr.add(offset + 1) == 0 } {
+            return Some(offset + 2);
+        }
+        offset += 1;
+    }
+    None
+}
+
+/// Calcule la longueur totale d'une structure SMBIOS (partie formatée + chaînes + `\0\0`).
+/// Retourne zéro si le header ou le double NUL terminal dépasse `max_len`.
+///
+/// # Safety
+/// `ptr` doit pointer vers `max_len` octets lisibles dans une même allocation.
+pub unsafe fn table_length(ptr: *const u8, max_len: usize) -> usize {
+    if ptr.is_null() || max_len < core::mem::size_of::<SmbiosHeader>() {
+        return 0;
+    }
+
+    // SAFETY: le contrat de la fonction garantit au moins un header lisible.
+    let header_len = unsafe { (*ptr.cast::<SmbiosHeader>()).length as usize };
+    unsafe { bounded_structure_length(ptr, header_len, max_len) }.unwrap_or(0)
 }
 
 /// Trouve la `index`-ième structure SMBIOS de type `type_` à partir d'une adresse de table
@@ -682,25 +747,27 @@ pub fn find_by_type_at(
             return None;
         }
 
+        let remaining = max_len - offset;
+        let len = unsafe { table_length(current, remaining) };
+        if len == 0 {
+            return None;
+        }
+
         // Fin de table SMBIOS (Type 127 / 0x7F)
         if header.type_ == SMBIOS_TYPE_END_OF_TABLE {
             if type_ == SMBIOS_TYPE_END_OF_TABLE && type_index == index {
-                return unsafe { SmbiosStruct::from_raw(current) };
+                return unsafe { SmbiosStruct::from_raw(current, len) };
             }
             return None;
         }
 
         if header.type_ == type_ {
             if type_index == index {
-                return unsafe { SmbiosStruct::from_raw(current) };
+                return unsafe { SmbiosStruct::from_raw(current, len) };
             }
             type_index += 1;
         }
 
-        let len = unsafe { table_length(current) };
-        if len == 0 || offset + len > max_len {
-            return None;
-        }
         offset += len;
     }
 
@@ -742,12 +809,14 @@ pub fn count_by_type_info(info: &SmbiosTableInfo, type_: u8) -> usize {
 ///   exactement `old_len` octets non-nuls et ne jamais créer de double null prématuré.
 ///
 /// # Safety
-/// `table_ptr` doit pointer vers le début d'une structure SMBIOS valide et accessible en écriture.
+/// `table_ptr` doit pointer vers `max_len` octets lisibles et accessibles en écriture
+/// dans une même allocation.
 pub unsafe fn edit_string(
     table_ptr: *mut u8,
     header_len: usize,
     field_index: u8,
     new_value: &[u8],
+    max_len: usize,
 ) {
     if table_ptr.is_null() || field_index == 0 {
         return;
@@ -762,41 +831,54 @@ pub unsafe fn edit_string(
         return;
     }
 
-    // Si la table de chaînes est vide (commence immédiatement par \0\0), aucune chaîne n'existe
-    let mut astr = unsafe { table_ptr.add(header_len) };
-    if unsafe { *astr == 0 && *astr.add(1) == 0 } {
+    // Valider toute la structure avant de parcourir ou modifier ses chaînes.
+    let Some(structure_len) = (unsafe { bounded_structure_length(table_ptr, header_len, max_len) })
+    else {
         return;
-    }
+    };
+    let strings_end = structure_len - 2;
+    let mut offset = header_len;
 
-    // Naviguer jusqu'à la `field_index`-ième chaîne (1-indexed)
+    // Naviguer jusqu'à la `field_index`-ième chaîne (1-indexed), sans dépasser
+    // le premier NUL du double NUL terminal.
     let mut index: u8 = 1;
     while index < field_index {
-        // Avancer jusqu'au '\0' de fin de la chaîne courante
-        while unsafe { *astr != 0 } {
-            astr = unsafe { astr.add(1) };
+        while offset < strings_end {
+            // SAFETY: `offset < strings_end < structure_len <= max_len`.
+            if unsafe { *table_ptr.add(offset) == 0 } {
+                break;
+            }
+            offset += 1;
         }
-        // Passer le '\0'
-        astr = unsafe { astr.add(1) };
-
-        // Si l'octet suivant est aussi '\0', on a atteint le double null (fin de structure)
-        if unsafe { *astr == 0 } {
+        if offset >= strings_end {
+            return;
+        }
+        offset += 1;
+        if offset >= strings_end {
             return;
         }
         index += 1;
     }
 
-    // Calculer la longueur de la chaîne existante
-    let old_len = {
-        let mut len = 0usize;
-        while unsafe { *astr.add(len) != 0 } {
-            len += 1;
-        }
-        len
-    };
+    if offset >= strings_end {
+        return;
+    }
 
+    // Calculer la longueur de la chaîne existante dans la structure validée.
+    let mut old_len = 0usize;
+    while offset + old_len < strings_end {
+        // SAFETY: `offset + old_len < strings_end < structure_len <= max_len`.
+        if unsafe { *table_ptr.add(offset + old_len) == 0 } {
+            break;
+        }
+        old_len += 1;
+    }
     if old_len == 0 {
         return;
     }
+
+    // SAFETY: la cible et ses `old_len` octets sont dans la structure validée.
+    let astr = unsafe { table_ptr.add(offset) };
 
     // Copier les octets non-nuls (tronqués à `old_len` si plus longs)
     let copy_len = actual_len.min(old_len);
@@ -807,6 +889,7 @@ pub unsafe fn edit_string(
         } else {
             val
         };
+        // SAFETY: `i < copy_len <= old_len`, donc l'écriture reste dans la chaîne.
         unsafe {
             *astr.add(i) = byte;
         }
@@ -814,6 +897,7 @@ pub unsafe fn edit_string(
 
     // Padder avec des espaces si la nouvelle chaîne est plus courte que l'originale
     for i in copy_len..old_len {
+        // SAFETY: `i < old_len`, donc l'écriture reste dans la chaîne validée.
         unsafe {
             *astr.add(i) = b' ';
         }
@@ -825,12 +909,13 @@ pub unsafe fn edit_string(
 /// Lit une chaîne depuis une structure SMBIOS et la convertit en UTF-16 null-terminated.
 ///
 /// # Safety
-/// `table_ptr` doit pointer vers une structure SMBIOS valide.
+/// `table_ptr` doit pointer vers `max_len` octets lisibles dans une même allocation.
 pub unsafe fn read_smbios_string(
     table_ptr: *const u8,
     header_len: usize,
     field_index: u8,
     output: &mut [u16],
+    max_len: usize,
 ) {
     if output.is_empty() {
         return;
@@ -841,33 +926,46 @@ pub unsafe fn read_smbios_string(
         return;
     }
 
-    let mut astr = unsafe { table_ptr.add(header_len) };
-    if unsafe { *astr == 0 && *astr.add(1) == 0 } {
+    let Some(structure_len) = (unsafe { bounded_structure_length(table_ptr, header_len, max_len) })
+    else {
         return;
-    }
+    };
+    let strings_end = structure_len - 2;
+    let mut offset = header_len;
 
     let mut index: u8 = 1;
     while index < field_index {
-        while unsafe { *astr != 0 } {
-            astr = unsafe { astr.add(1) };
+        while offset < strings_end {
+            // SAFETY: `offset < strings_end < structure_len <= max_len`.
+            if unsafe { *table_ptr.add(offset) == 0 } {
+                break;
+            }
+            offset += 1;
         }
-        astr = unsafe { astr.add(1) };
-
-        if unsafe { *astr == 0 } {
+        if offset >= strings_end {
+            return;
+        }
+        offset += 1;
+        if offset >= strings_end {
             return;
         }
         index += 1;
     }
 
+    if offset > strings_end {
+        return;
+    }
+
     let max = output.len() - 1;
     let mut written = 0usize;
-    for (i, out_slot) in output.iter_mut().enumerate().take(max) {
-        let ch = unsafe { *astr.add(i) };
+    while written < max && written <= strings_end - offset {
+        // SAFETY: `offset + written <= strings_end < structure_len <= max_len`.
+        let ch = unsafe { *table_ptr.add(offset + written) };
         if ch == 0 {
             break;
         }
-        *out_slot = ch as u16;
-        written = i + 1;
+        output[written] = ch as u16;
+        written += 1;
     }
     output[written] = 0;
 }
@@ -937,6 +1035,195 @@ mod tests {
         buf
     }
 
+    fn structure_with_canary_strings(type_: u8, formatted_len: usize) -> Vec<u8> {
+        let mut bytes = vec![0xA5u8; formatted_len + 24];
+        bytes[0] = type_;
+        bytes[1] = formatted_len as u8;
+        bytes[formatted_len..formatted_len + 16].copy_from_slice(b"CANARY-UUID-FLD!");
+        bytes[formatted_len + 16] = 0;
+        bytes[formatted_len + 17] = 0;
+        bytes
+    }
+
+    #[test]
+    fn test_typed_accessors_require_the_complete_declared_structure() {
+        macro_rules! assert_full_structure_required {
+            ($type_:expr, $method:ident, $struct_:ty) => {{
+                let full_len = core::mem::size_of::<$struct_>();
+                let short_bytes = structure_with_canary_strings($type_, full_len - 1);
+                let short = unsafe {
+                    SmbiosStruct::from_raw(short_bytes.as_ptr(), short_bytes.len()).unwrap()
+                };
+                assert!(
+                    short.$method().is_none(),
+                    "type {} accessor must reject formatted length {:#x}",
+                    $type_,
+                    full_len - 1
+                );
+
+                let full_bytes = structure_with_canary_strings($type_, full_len);
+                let full = unsafe {
+                    SmbiosStruct::from_raw(full_bytes.as_ptr(), full_bytes.len()).unwrap()
+                };
+                assert!(full.$method().is_some());
+            }};
+        }
+
+        assert_full_structure_required!(SMBIOS_TYPE_BIOS, as_type0, SmbiosType0);
+        assert_full_structure_required!(SMBIOS_TYPE_SYSTEM, as_type1, SmbiosType1);
+        assert_full_structure_required!(SMBIOS_TYPE_BASEBOARD, as_type2, SmbiosType2);
+        assert_full_structure_required!(SMBIOS_TYPE_ENCLOSURE, as_type3, SmbiosType3);
+        assert_full_structure_required!(SMBIOS_TYPE_PROCESSOR, as_type4, SmbiosType4);
+        assert_full_structure_required!(SMBIOS_TYPE_OEM_STRINGS, as_type11, SmbiosType11);
+        assert_full_structure_required!(SMBIOS_TYPE_MEMORY_DEVICE, as_type17, SmbiosType17);
+        assert_full_structure_required!(SMBIOS_TYPE_PORTABLE_BATTERY, as_type22, SmbiosType22);
+        assert_full_structure_required!(SMBIOS_TYPE_POWER_SUPPLY, as_type39, SmbiosType39);
+    }
+
+    #[test]
+    fn test_table_length_rejects_truncated_header() {
+        let mut buf = [b'X'; 16];
+        buf[0] = SMBIOS_TYPE_SYSTEM;
+        buf[1] = 4;
+        buf[2] = 0;
+        buf[4] = 0;
+        buf[5] = 0;
+
+        let len = unsafe { table_length(buf.as_ptr(), 3) };
+        assert_eq!(len, 0, "un header de 4 octets ne tient pas dans 3 octets");
+    }
+
+    #[test]
+    fn test_table_length_rejects_header_length_beyond_buffer() {
+        let mut buf = [b'X'; 16];
+        buf[0] = SMBIOS_TYPE_SYSTEM;
+        buf[1] = 12;
+        buf[12] = 0;
+        buf[13] = 0;
+
+        let len = unsafe { table_length(buf.as_ptr(), 8) };
+        assert_eq!(len, 0, "le header formaté dépasse les 8 octets fournis");
+    }
+
+    #[test]
+    fn test_table_length_rejects_unterminated_strings() {
+        let mut buf = [b'X'; 16];
+        buf[0] = SMBIOS_TYPE_SYSTEM;
+        buf[1] = 4;
+        buf[4..8].copy_from_slice(b"ABCD");
+        buf[8] = 0;
+        buf[9] = 0;
+
+        let len = unsafe { table_length(buf.as_ptr(), 8) };
+        assert_eq!(len, 0, "le double NUL est hors des 8 octets fournis");
+    }
+
+    #[test]
+    fn test_find_by_type_rejects_truncated_matching_structure() {
+        let mut buf = [b'X'; 16];
+        buf[0] = SMBIOS_TYPE_SYSTEM;
+        buf[1] = 0x1B;
+
+        let table = find_by_type_at(buf.as_ptr() as usize, 8, SMBIOS_TYPE_SYSTEM, 0);
+        assert!(
+            table.is_none(),
+            "la structure trouvée dépasse la table fournie"
+        );
+    }
+
+    #[test]
+    fn test_edit_string_rejects_header_length_beyond_buffer() {
+        let mut buf = [b'X'; 16];
+        buf[12] = b'A';
+        buf[13] = 0;
+        buf[14] = 0;
+        let before = buf;
+
+        unsafe {
+            edit_string(buf.as_mut_ptr(), 12, 1, b"Z", 8);
+        }
+        assert_eq!(buf, before, "aucune écriture ne doit dépasser 8 octets");
+    }
+
+    #[test]
+    fn test_edit_string_rejects_unterminated_strings() {
+        let mut buf = [b'X'; 16];
+        buf[4..8].copy_from_slice(b"ABCD");
+        buf[8] = 0;
+        buf[9] = 0;
+        let before = buf;
+
+        unsafe {
+            edit_string(buf.as_mut_ptr(), 4, 1, b"Z", 8);
+        }
+        assert_eq!(
+            buf, before,
+            "une chaîne sans double NUL borné n'est pas éditable"
+        );
+    }
+
+    #[test]
+    fn test_edit_string_rejects_out_of_range_index_without_touching_guard() {
+        let mut buf = [b'X'; 16];
+        buf[4] = b'A';
+        buf[5] = 0;
+        buf[6] = b'B';
+        buf[7] = 0;
+        buf[8] = 0;
+
+        unsafe {
+            edit_string(buf.as_mut_ptr(), 4, 2, b"Z", 6);
+        }
+        assert_eq!(buf[6], b'B', "l'index 2 ne doit pas atteindre le garde");
+    }
+
+    #[test]
+    fn test_read_smbios_string_rejects_header_length_beyond_buffer() {
+        let mut buf = [b'X'; 16];
+        buf[12] = b'A';
+        buf[13] = 0;
+        buf[14] = 0;
+        let mut output = [0xFFFF; 8];
+
+        unsafe {
+            read_smbios_string(buf.as_ptr(), 12, 1, &mut output, 8);
+        }
+        assert_eq!(output[0], 0, "aucune lecture ne doit dépasser 8 octets");
+    }
+
+    #[test]
+    fn test_read_smbios_string_rejects_unterminated_strings() {
+        let mut buf = [b'X'; 16];
+        buf[4..8].copy_from_slice(b"ABCD");
+        buf[8] = 0;
+        buf[9] = 0;
+        let mut output = [0xFFFF; 8];
+
+        unsafe {
+            read_smbios_string(buf.as_ptr(), 4, 1, &mut output, 8);
+        }
+        assert_eq!(
+            output[0], 0,
+            "une chaîne non terminée dans la borne est vide"
+        );
+    }
+
+    #[test]
+    fn test_read_smbios_string_rejects_out_of_range_index() {
+        let mut buf = [b'X'; 16];
+        buf[4] = b'A';
+        buf[5] = 0;
+        buf[6] = b'B';
+        buf[7] = 0;
+        buf[8] = 0;
+        let mut output = [0xFFFF; 8];
+
+        unsafe {
+            read_smbios_string(buf.as_ptr(), 4, 2, &mut output, 6);
+        }
+        assert_eq!(output[0], 0, "l'index 2 ne doit pas lire le garde");
+    }
+
     #[test]
     fn test_edit_string_never_corrupts_table_with_fixed_buffer() {
         let mut table = build_mock_smbios_table();
@@ -944,7 +1231,7 @@ mod tests {
 
         // Vérifier qu'on trouve Type 1 et Type 17 avant édition
         let s1 = find_by_type_at(addr, table.len(), SMBIOS_TYPE_SYSTEM, 0).unwrap();
-        let s1_len_before = unsafe { table_length(s1.ptr.raw) };
+        let s1_len_before = unsafe { table_length(s1.ptr.raw, s1.structure_length()) };
 
         // Simuler un buffer fixe de 64 octets rempli de 0 après 6 caractères ("XY9876\0\0...")
         // C'était le bug critique #1 : edit_string écrivait des 0x00 dans la table !
@@ -952,18 +1239,30 @@ mod tests {
         fixed_buf[..6].copy_from_slice(b"XY9876");
 
         unsafe {
-            edit_string(s1.ptr.raw as *mut u8, s1.header_length(), 4, &fixed_buf);
+            edit_string(
+                s1.ptr.raw as *mut u8,
+                s1.header_length(),
+                4,
+                &fixed_buf,
+                s1.structure_length(),
+            );
         }
 
         // La longueur totale de la structure Type 1 DOIT rester strictement identique !
-        let s1_len_after = unsafe { table_length(s1.ptr.raw) };
+        let s1_len_after = unsafe { table_length(s1.ptr.raw, s1.structure_length()) };
         assert_eq!(s1_len_before, s1_len_after);
 
         // Les chaînes suivantes (5="SKU-001" et 6="Default") et la structure suivante (Type 17)
         // doivent toujours être intactes et accessibles !
         let mut sku = [0u16; 32];
         unsafe {
-            read_smbios_string(s1.ptr.raw, s1.header_length(), 5, &mut sku);
+            read_smbios_string(
+                s1.ptr.raw,
+                s1.header_length(),
+                5,
+                &mut sku,
+                s1.structure_length(),
+            );
         }
         assert_eq!(sku[0], b'S' as u16);
         assert_eq!(sku[1], b'K' as u16);

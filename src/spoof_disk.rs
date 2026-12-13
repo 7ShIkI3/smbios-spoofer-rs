@@ -17,40 +17,35 @@ use crate::utils;
 #[cfg(target_os = "uefi")]
 use core::ffi::c_void;
 #[cfg(target_os = "uefi")]
-use uefi::Status;
-#[cfg(target_os = "uefi")]
 use uefi::boot::{self, SearchType};
+#[cfg(target_os = "uefi")]
+use uefi::Status;
 
 // ─── Constantes & GUIDs UEFI (`EFI_DISK_INFO_PROTOCOL`) ─────────────────────
 
 /// `EFI_DISK_INFO_PROTOCOL_GUID` = `{d432a67f-14dc-484b-b3bb-3f0291849327}`
 pub const DISK_INFO_PROTOCOL_GUID: uefi::Guid = uefi::Guid::from_bytes([
-    0x7f, 0xa6, 0x32, 0xd4, 0xdc, 0x14, 0x4b, 0x48,
-    0xb3, 0xbb, 0x3f, 0x02, 0x91, 0x84, 0x93, 0x27,
+    0x7f, 0xa6, 0x32, 0xd4, 0xdc, 0x14, 0x4b, 0x48, 0xb3, 0xbb, 0x3f, 0x02, 0x91, 0x84, 0x93, 0x27,
 ]);
 
 /// `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL_GUID` = `{52c78312-8edc-4233-98f2-1a1aa5e388a5}`
 pub const NVME_PASS_THRU_PROTOCOL_GUID: uefi::Guid = uefi::Guid::from_bytes([
-    0x12, 0x83, 0xc7, 0x52, 0xdc, 0x8e, 0x33, 0x42,
-    0x98, 0xf2, 0x1a, 0x1a, 0xa5, 0xe3, 0x88, 0xa5,
+    0x12, 0x83, 0xc7, 0x52, 0xdc, 0x8e, 0x33, 0x42, 0x98, 0xf2, 0x1a, 0x1a, 0xa5, 0xe3, 0x88, 0xa5,
 ]);
 
 /// `EFI_DISK_INFO_NVME_INTERFACE_GUID` = `{3ab14680-5d3f-4a4d-bcdc-cc380018c7f7}`
 pub const DISK_INFO_NVME_INTERFACE_BYTES: [u8; 16] = [
-    0x80, 0x46, 0xb1, 0x3a, 0x3f, 0x5d, 0x4d, 0x4a,
-    0xbc, 0xdc, 0xcc, 0x38, 0x00, 0x18, 0xc7, 0xf7,
+    0x80, 0x46, 0xb1, 0x3a, 0x3f, 0x5d, 0x4d, 0x4a, 0xbc, 0xdc, 0xcc, 0x38, 0x00, 0x18, 0xc7, 0xf7,
 ];
 
 /// `EFI_DISK_INFO_AHCI_INTERFACE_GUID` = `{9e498932-4abc-45af-a34d-0247787be7c6}`
 pub const DISK_INFO_AHCI_INTERFACE_BYTES: [u8; 16] = [
-    0x32, 0x89, 0x49, 0x9e, 0xbc, 0x4a, 0xaf, 0x45,
-    0xa3, 0x4d, 0x02, 0x47, 0x78, 0x7b, 0xe7, 0xc6,
+    0x32, 0x89, 0x49, 0x9e, 0xbc, 0x4a, 0xaf, 0x45, 0xa3, 0x4d, 0x02, 0x47, 0x78, 0x7b, 0xe7, 0xc6,
 ];
 
 /// `EFI_DISK_INFO_IDE_INTERFACE_GUID` = `{5e948fe3-26d3-42b5-af17-610287188dec}`
 pub const DISK_INFO_IDE_INTERFACE_BYTES: [u8; 16] = [
-    0xe3, 0x8f, 0x94, 0x5e, 0xd3, 0x26, 0xb5, 0x42,
-    0xaf, 0x17, 0x61, 0x02, 0x87, 0x18, 0x8d, 0xec,
+    0xe3, 0x8f, 0x94, 0x5e, 0xd3, 0x26, 0xb5, 0x42, 0xaf, 0x17, 0x61, 0x02, 0x87, 0x18, 0x8d, 0xec,
 ];
 
 /// Longueur standard d'un numéro de série ATA / NVMe (20 octets ASCII).
@@ -109,6 +104,28 @@ pub struct EfiNvmExpressCommand {
     pub cdw15: u32,
 }
 
+/// Valeur du bit `CDW10 valid` dans `EFI_NVM_EXPRESS_COMMAND.Flags`.
+#[cfg(any(target_os = "uefi", test))]
+const NVME_COMMAND_CDW10_VALID: u8 = 0x04;
+
+#[cfg(any(target_os = "uefi", test))]
+fn nvme_identify_controller_command() -> EfiNvmExpressCommand {
+    EfiNvmExpressCommand {
+        cdw0: 0x06,
+        flags: NVME_COMMAND_CDW10_VALID,
+        rsvd1: [0; 3],
+        nsid: 0,
+        cdw2: 0,
+        cdw3: 0,
+        cdw10: 1,
+        cdw11: 0,
+        cdw12: 0,
+        cdw13: 0,
+        cdw14: 0,
+        cdw15: 0,
+    }
+}
+
 /// Paquet de commande `EFI_NVM_EXPRESS_PASS_THRU_COMMAND_PACKET`.
 #[repr(C)]
 pub struct EfiNvmExpressPassThruCommandPacket {
@@ -138,7 +155,12 @@ pub struct EfiNvmExpressPassThruProtocol {
 }
 
 /// Vérifie si une commande NVMe Admin correspond à `Identify Controller` (`Opcode == 0x06`, `CNS == 0x01`).
-pub fn is_nvme_admin_identify_controller(queue_type: u8, cdw0: u32, cdw10: u32, transfer_len: u32) -> bool {
+pub fn is_nvme_admin_identify_controller(
+    queue_type: u8,
+    cdw0: u32,
+    cdw10: u32,
+    transfer_len: u32,
+) -> bool {
     queue_type == 0
         && (cdw0 & 0xFF) == 0x06
         && (cdw10 & 0xFF) == 0x01
@@ -146,6 +168,16 @@ pub fn is_nvme_admin_identify_controller(queue_type: u8, cdw0: u32, cdw10: u32, 
 }
 
 // ─── Fonctions pures de parsing & patch (NVMe / ATA / SCSI) ─────────────────
+
+/// Borne une taille rapportée par un protocole à l'allocation réellement fournie.
+#[cfg(any(target_os = "uefi", test))]
+fn validated_response(buf: &[u8], reported_size: u32, minimum: usize) -> Option<&[u8]> {
+    let size = reported_size as usize;
+    if size < minimum || size > buf.len() {
+        return None;
+    }
+    Some(&buf[..size])
+}
 
 /// Convertit une tranche d'octets ASCII (avec espaces de padding en tête/queue)
 /// en buffer UTF-16 terminé par `0`.
@@ -606,21 +638,23 @@ unsafe fn query_disk_hardware(
         )
     };
 
-    if status == Status::SUCCESS && (size as usize) >= 40 {
-        let is_nvme = is_nvme_interface(&iface, size as usize);
-        let (serial, model) = if is_nvme {
-            (
-                parse_nvme_identify_serial(&buf[..size as usize]),
-                parse_nvme_identify_model(&buf[..size as usize]),
-            )
-        } else {
-            (
-                parse_ata_identify_serial(&buf[..size as usize]),
-                parse_ata_identify_model(&buf[..size as usize]),
-            )
-        };
-        if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
-            return Some((is_nvme, serial, model));
+    if status == Status::SUCCESS {
+        if let Some(response) = validated_response(&buf, size, 40) {
+            let is_nvme = is_nvme_interface(&iface, response.len());
+            let (serial, model) = if is_nvme {
+                (
+                    parse_nvme_identify_serial(response),
+                    parse_nvme_identify_model(response),
+                )
+            } else {
+                (
+                    parse_ata_identify_serial(response),
+                    parse_ata_identify_model(response),
+                )
+            };
+            if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
+                return Some((is_nvme, serial, model));
+            }
         }
     }
 
@@ -634,11 +668,13 @@ unsafe fn query_disk_hardware(
             &mut ata_size as *mut u32,
         )
     };
-    if status_ata == Status::SUCCESS && (ata_size as usize) >= 40 {
-        let serial = parse_ata_identify_serial(&ata_buf[..ata_size as usize]);
-        let model = parse_ata_identify_model(&ata_buf[..ata_size as usize]);
-        if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
-            return Some((false, serial, model));
+    if status_ata == Status::SUCCESS {
+        if let Some(response) = validated_response(&ata_buf, ata_size, 40) {
+            let serial = parse_ata_identify_serial(response);
+            let model = parse_ata_identify_model(response);
+            if utils::str_len_u16(&serial) > 0 || utils::str_len_u16(&model) > 0 {
+                return Some((false, serial, model));
+            }
         }
     }
 
@@ -652,65 +688,21 @@ unsafe fn query_disk_hardware(
             &mut inq_size as *mut u32,
         )
     };
-    if status_inq == Status::SUCCESS && (inq_size as usize) >= 32 {
-        let model = parse_scsi_inquiry_model(&inq_buf[..inq_size as usize]);
-        let serial = if (inq_size as usize) >= 56 {
-            ascii_trimmed_to_u16(&inq_buf[36..56])
-        } else {
-            [0u16; 64]
-        };
-        if utils::str_len_u16(&model) > 0 || utils::str_len_u16(&serial) > 0 {
-            return Some((false, serial, model));
+    if status_inq == Status::SUCCESS {
+        if let Some(response) = validated_response(&inq_buf, inq_size, 32) {
+            let model = parse_scsi_inquiry_model(response);
+            let serial = if response.len() >= 56 {
+                ascii_trimmed_to_u16(&response[36..56])
+            } else {
+                [0u16; 64]
+            };
+            if utils::str_len_u16(&model) > 0 || utils::str_len_u16(&serial) > 0 {
+                return Some((false, serial, model));
+            }
         }
     }
 
     None
-}
-
-/// Patche en mémoire le buffer `Identify` éventuellement mis en cache dans la structure
-/// privée du pilote DXE autour de `disk_info_ptr` (sans franchir de frontière de page non allouée).
-#[cfg(target_os = "uefi")]
-unsafe fn patch_cached_driver_context(
-    disk_info_ptr: *mut EfiDiskInfoProtocol,
-    is_nvme: bool,
-    orig_serial: &[u16; 64],
-    new_serial: &[u16; 64],
-) {
-    if utils::str_len_u16(orig_serial) < 4 || utils::str_len_u16(new_serial) == 0 {
-        return;
-    }
-
-    let needle = if is_nvme {
-        encode_nvme_serial_bytes(orig_serial)
-    } else {
-        encode_ata_serial_bytes(orig_serial)
-    };
-    let replacement = if is_nvme {
-        encode_nvme_serial_bytes(new_serial)
-    } else {
-        encode_ata_serial_bytes(new_serial)
-    };
-
-    if needle == replacement {
-        return;
-    }
-
-    // Reste strictement à l'intérieur de la même page 4 Ko que `disk_info_ptr`
-    // pour éviter tout Page Fault sur une page adjacente non mappée.
-    let base_addr = (disk_info_ptr as usize) & !0xFFFusize;
-    let page_ptr = base_addr as *mut u8;
-    let page_len = 4096usize;
-
-    let slice = unsafe { core::slice::from_raw_parts_mut(page_ptr, page_len) };
-    let mut offset = 0usize;
-    while offset + DISK_SERIAL_RAW_LEN <= page_len {
-        if slice[offset..offset + DISK_SERIAL_RAW_LEN] == needle {
-            slice[offset..offset + DISK_SERIAL_RAW_LEN].copy_from_slice(&replacement);
-            offset += DISK_SERIAL_RAW_LEN;
-        } else {
-            offset += 1;
-        }
-    }
 }
 
 /// Interroge directement un contrôleur `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL` via la commande
@@ -743,21 +735,8 @@ unsafe fn query_nvme_pass_thru_controller(
     let mut id_buf = AlignedIdentifyBuf([0u8; NVME_IDENTIFY_SIZE]);
     let mut completion = [0u32; 4];
 
-    // CDW0: Opcode = 0x06 (Admin Identify), Flags = 0x01 (CDW10 valid), CNS = 0x01 (Controller)
-    let mut cmd = EfiNvmExpressCommand {
-        cdw0: 0x06,
-        flags: 0x01,
-        rsvd1: [0; 3],
-        nsid: 0,
-        cdw2: 0,
-        cdw3: 0,
-        cdw10: 1,
-        cdw11: 0,
-        cdw12: 0,
-        cdw13: 0,
-        cdw14: 0,
-        cdw15: 0,
-    };
+    // CDW0: Opcode = 0x06 (Admin Identify), Flags = CDW10 valid, CNS = 0x01 (Controller)
+    let mut cmd = nvme_identify_controller_command();
 
     let mut packet = EfiNvmExpressPassThruCommandPacket {
         command_timeout: 5_000_000, // 500 ms in 100ns units
@@ -786,10 +765,7 @@ unsafe fn query_nvme_pass_thru_controller(
 /// du premier disque détecté via `EFI_DISK_INFO_PROTOCOL` ou `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL`
 /// avant tout patch.
 #[cfg(target_os = "uefi")]
-pub fn read_original_disks(
-    first_serial: &mut [u16; 64],
-    first_model: &mut [u16; 64],
-) -> usize {
+pub fn read_original_disks(first_serial: &mut [u16; 64], first_model: &mut [u16; 64]) -> usize {
     unsafe {
         let cached_count = *core::ptr::addr_of!(CACHED_ORIG_DISK_COUNT);
         if cached_count > 0 {
@@ -807,7 +783,8 @@ pub fn read_original_disks(
     let mut disk_count = 0usize;
 
     // 1. Recherche via `EFI_DISK_INFO_PROTOCOL`
-    if let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
+    if let Ok(handles) =
+        boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
     {
         for handle in handles.iter() {
             let Ok(disk_proto) = (unsafe {
@@ -883,10 +860,7 @@ pub fn read_original_disks(
 }
 
 #[cfg(not(target_os = "uefi"))]
-pub fn read_original_disks(
-    first_serial: &mut [u16; 64],
-    first_model: &mut [u16; 64],
-) -> usize {
+pub fn read_original_disks(first_serial: &mut [u16; 64], first_model: &mut [u16; 64]) -> usize {
     first_serial.fill(0);
     first_model.fill(0);
     0
@@ -900,7 +874,8 @@ pub fn spoof_disks(config: &SpoofConfig) -> u32 {
     let mut spoofed_count: u32 = 0;
 
     // 1. Hook `EFI_DISK_INFO_PROTOCOL` (s'il est présent sur la plateforme)
-    if let Ok(handles) = boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
+    if let Ok(handles) =
+        boot::locate_handle_buffer(SearchType::ByProtocol(&DISK_INFO_PROTOCOL_GUID))
     {
         for (idx, handle) in handles.iter().enumerate() {
             let Ok(mut disk_proto) = (unsafe {
@@ -955,9 +930,6 @@ pub fn spoof_disks(config: &SpoofConfig) -> u32 {
                 }
                 slot.spoof_serial = target_serial;
 
-                // Patche le cache interne éventuel dans la page du pilote DXE
-                patch_cached_driver_context(disk_info_ptr, is_nvme, &orig_serial, &target_serial);
-
                 // Installe les hooks sur la table de protocole en RAM
                 (*disk_info_ptr).identify = hooked_disk_identify;
                 (*disk_info_ptr).inquiry = hooked_disk_inquiry;
@@ -974,7 +946,11 @@ pub fn spoof_disks(config: &SpoofConfig) -> u32 {
     {
         let cfg_disk_serial = config.disk_serial;
         let cfg_disk_seed = config.disk_serial_seed;
-        for (idx, handle) in nvme_handles.iter().take(MAX_HOOKED_NVME_PASS_THRU).enumerate() {
+        for (idx, handle) in nvme_handles
+            .iter()
+            .take(MAX_HOOKED_NVME_PASS_THRU)
+            .enumerate()
+        {
             let Ok(mut nvme_proto) = (unsafe {
                 boot::open_protocol::<EfiNvmExpressPassThruProtocol>(
                     boot::OpenProtocolParams {
@@ -1076,7 +1052,10 @@ mod tests {
         let parsed_sn = parse_nvme_identify_serial(&nvme_data);
         let parsed_mn = parse_nvme_identify_model(&nvme_data);
         assert_eq!(u16_buf_to_string(&parsed_sn), "S4EVNF0M812345X");
-        assert_eq!(u16_buf_to_string(&parsed_mn), "Samsung SSD 970 EVO Plus 1TB");
+        assert_eq!(
+            u16_buf_to_string(&parsed_mn),
+            "Samsung SSD 970 EVO Plus 1TB"
+        );
 
         let new_sn = str_to_u16_buf("K9TRPL4B990123Z");
         assert!(patch_nvme_identify_serial(&mut nvme_data, &new_sn));
@@ -1087,7 +1066,24 @@ mod tests {
         assert_eq!(&nvme_data[4..24], b"K9TRPL4B990123Z     ");
         // Model number untouched
         let reparsed_mn = parse_nvme_identify_model(&nvme_data);
-        assert_eq!(u16_buf_to_string(&reparsed_mn), "Samsung SSD 970 EVO Plus 1TB");
+        assert_eq!(
+            u16_buf_to_string(&reparsed_mn),
+            "Samsung SSD 970 EVO Plus 1TB"
+        );
+    }
+
+    #[test]
+    fn test_nvme_serial_patch_preserves_surrounding_identify_data() {
+        let mut nvme_data = vec![0xA5u8; NVME_IDENTIFY_SIZE];
+        nvme_data[4..24].copy_from_slice(b"S4EVNF0M812345X     ");
+        let original = nvme_data.clone();
+        let new_sn = str_to_u16_buf("K9TRPL4B990123Z");
+
+        assert!(patch_nvme_identify_serial(&mut nvme_data, &new_sn));
+
+        assert_eq!(&nvme_data[..4], &original[..4]);
+        assert_eq!(&nvme_data[4..24], b"K9TRPL4B990123Z     ");
+        assert_eq!(&nvme_data[24..], &original[24..]);
     }
 
     #[test]
@@ -1127,12 +1123,63 @@ mod tests {
     }
 
     #[test]
+    fn test_reported_response_sizes_are_bounded_by_their_allocations() {
+        for (capacity, minimum) in [
+            (NVME_IDENTIFY_SIZE, 40usize),
+            (ATA_IDENTIFY_SIZE, 40),
+            (96, 32),
+        ] {
+            let buffer = vec![0xA5u8; capacity];
+            let exact = validated_response(&buffer, capacity as u32, minimum)
+                .expect("the exact allocation size must be accepted");
+            assert_eq!(exact.len(), capacity);
+            assert!(validated_response(&buffer, (capacity + 1) as u32, minimum).is_none());
+            assert!(validated_response(&buffer, u32::MAX, minimum).is_none());
+            assert!(validated_response(&buffer, (minimum - 1) as u32, minimum).is_none());
+        }
+    }
+
+    #[test]
+    fn test_nvme_identify_controller_command_marks_cdw10_valid() {
+        let cmd = nvme_identify_controller_command();
+
+        assert_eq!(NVME_COMMAND_CDW10_VALID, 0x04);
+        assert_eq!(cmd.flags, NVME_COMMAND_CDW10_VALID);
+        assert_eq!(cmd.cdw0, 0x06);
+        assert_eq!(cmd.cdw10, 0x01);
+        assert_eq!(cmd.nsid, 0);
+        assert_eq!(cmd.rsvd1, [0; 3]);
+        assert_eq!(cmd.cdw2, 0);
+        assert_eq!(cmd.cdw3, 0);
+        assert_eq!(cmd.cdw11, 0);
+        assert_eq!(cmd.cdw12, 0);
+        assert_eq!(cmd.cdw13, 0);
+        assert_eq!(cmd.cdw14, 0);
+        assert_eq!(cmd.cdw15, 0);
+    }
+
+    #[test]
     fn test_nvme_admin_identify_controller_detection() {
         // Admin queue (0), Opcode 0x06 (Identify), CNS 0x01 (Controller), 4096 bytes
-        assert!(is_nvme_admin_identify_controller(0, 0x0000_0006, 0x0000_0001, 4096));
+        assert!(is_nvme_admin_identify_controller(
+            0,
+            0x0000_0006,
+            0x0000_0001,
+            4096
+        ));
         // Non-admin queue (1) -> false
-        assert!(!is_nvme_admin_identify_controller(1, 0x0000_0006, 0x0000_0001, 4096));
+        assert!(!is_nvme_admin_identify_controller(
+            1,
+            0x0000_0006,
+            0x0000_0001,
+            4096
+        ));
         // Namespace identify (CNS 0x00) -> false
-        assert!(!is_nvme_admin_identify_controller(0, 0x0000_0006, 0x0000_0000, 4096));
+        assert!(!is_nvme_admin_identify_controller(
+            0,
+            0x0000_0006,
+            0x0000_0000,
+            4096
+        ));
     }
 }

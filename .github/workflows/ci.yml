@@ -24,10 +24,36 @@ jobs:
           targets: x86_64-unknown-uefi,x86_64-pc-windows-msvc
           components: clippy,rustfmt
 
+      - name: Configure MSVC x64 Build Tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Check Formatting of Hardened Rust Modules
+        run: rustfmt --edition 2021 --check src/smbios.rs src/patch.rs src/spoof_disk.rs src/win_disk_patch.rs src/spoof_net.rs driver/src/lib.rs
+
+      - name: Validate Installer Syntax and Isolated Tests
+        shell: bash
+        run: |
+          bash -n install.sh
+          python tests/install_sh_tests.py
+          python tests/driver_lifetime_tests.py
+
+      - name: Validate PowerShell Installer Syntax
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/tools/discover.ps1", [ref]$null, [ref]$errors)
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
+          & "$PWD/tests/discovery_tests.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run Clippy Linter (Default Features)
         run: cargo clippy --target x86_64-unknown-uefi -- -D warnings
 
-      - name: Run Clippy Linter (All Features: headless, spoof-disk, spoof-mac, agentic)
+      - name: "Run Clippy Linter (All Features: headless, spoof-disk, spoof-mac, agentic)"
         run: cargo clippy --target x86_64-unknown-uefi --features "headless,spoof-disk,spoof-mac,agentic" -- -D warnings
 
       - name: Run Clippy Linter (Windows Kernel WDM Driver)
@@ -39,8 +65,17 @@ jobs:
       - name: Build UEFI Release Binary (GOP GUI Mode)
         run: cargo build --release --target x86_64-unknown-uefi
 
+      - name: Build UEFI Release Binary (Headless Mode)
+        env:
+          CARGO_TARGET_DIR: target/headless
+        run: cargo build --release --target x86_64-unknown-uefi --features headless
+
       - name: Build Windows Kernel WDM Disk Filter Driver (.sys)
         run: cargo build --release --manifest-path driver/Cargo.toml --target x86_64-pc-windows-msvc
+
+      - name: Package Driver with .sys Extension
+        shell: pwsh
+        run: Copy-Item driver/target/x86_64-pc-windows-msvc/release/smbios-disk-filter.exe driver/target/x86_64-pc-windows-msvc/release/smbios-disk-filter.sys -Force
 
       - name: Upload smbios-spoofer.efi & smbios-disk-filter.sys Artifacts
         uses: actions/upload-artifact@v4
@@ -48,4 +83,4 @@ jobs:
           name: smbios-spoofer-artifacts
           path: |
             target/x86_64-unknown-uefi/release/smbios-spoofer.efi
-            driver/target/x86_64-pc-windows-msvc/release/smbios-disk-filter.exe
+            driver/target/x86_64-pc-windows-msvc/release/smbios-disk-filter.sys

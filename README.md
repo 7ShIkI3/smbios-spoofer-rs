@@ -6,10 +6,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/releases"><img src="https://img.shields.io/badge/version-0.2.1-blue.svg?style=for-the-badge&logo=git" alt="Version 0.2.1"></a>
+  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/releases"><img src="https://img.shields.io/badge/version-0.2.2-blue.svg?style=for-the-badge&logo=git" alt="Version 0.2.2"></a>
   <a href="https://rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.85%2B-orange.svg?style=for-the-badge&logo=rust" alt="Rust 1.85+"></a>
   <a href="https://uefi.org"><img src="https://img.shields.io/badge/UEFI%20%2B%20WDM-x86__64-2ea44f.svg?style=for-the-badge&logo=windows" alt="UEFI + WDM x86_64"></a>
-  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/actions"><img src="https://img.shields.io/badge/tests-141%20passed-success.svg?style=for-the-badge&logo=checkmarx" alt="141 Tests Passed"></a>
+  <a href="https://github.com/7ShIkI3/smbios-spoofer-rs/actions"><img src="https://github.com/7ShIkI3/smbios-spoofer-rs/actions/workflows/ci.yml/badge.svg" alt="Build and test status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-informational.svg?style=for-the-badge" alt="License MIT"></a>
 </p>
 
@@ -49,7 +49,7 @@ When your PC turns on, `smbios-spoofer.efi` runs at `#1` in the UEFI `BootOrder`
 ---
 
 ### 2. One-Click Automated Windows Installer (`.\install.ps1`)
-No paid EasyUEFI software or external 10 GB Windows Driver Kit (WDK) required. Running `install.bat` (or `.\install.ps1` as Administrator) runs all **141 unit & integration tests**, compiles both `smbios-spoofer.efi` (`61.5 KB`) and `smbios-disk-filter.sys` (`16.5 KB`), mounts the EFI System Partition (`mountvol /S`), deploys the binaries, and registers the UEFI boot entry at `#1` in `{fwbootmgr}` via `bcdedit`:
+No paid EasyUEFI software or external 10 GB Windows Driver Kit (WDK) required. Running `install.bat` (or `.\install.ps1` as Administrator) runs the **full unit & integration test suite**, compiles both `smbios-spoofer.efi` and `smbios-disk-filter.sys`, mounts the EFI System Partition (`mountvol /S`), deploys the binaries, and registers the UEFI boot entry at `#1` in `{fwbootmgr}` via `bcdedit`:
 
 <p align="center">
   <img src="images/installer-flow.png" alt="1-Click Automated Installer Flow" width="920">
@@ -78,7 +78,7 @@ Because once `winload.efi` calls `ExitBootServices()`, UEFI protocols cease to e
    - Hooks `EFI_DISK_INFO_PROTOCOL` (`Identify` & `Inquiry`) and `EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL` (`PassThru` Admin `Opcode 0x06`).
    - Persists the generated 20-byte `disk_serial` and `disk_serial_seed` into UEFI NVRAM (`SmbiosSpoof`, `NV+BS+RT`) and `\EFI\SmbiosSpoofer\uuid.dat` (`v9`).
 2. **Stage 2 — Windows Kernel Ring 0 WDM Filter (`driver/src/lib.rs` + `src/win_disk_patch.rs`)**:
-   - Compiles into an `8.5 KB` native WDM driver (`smbios-disk-filter.sys`) using standard Rust + MSVC `lib.exe` (`ntoskrnl.def`)—**zero external C++ WDK installation required**.
+   - Compiles into a native WDM driver (`smbios-disk-filter.sys`) using standard Rust + MSVC `lib.exe` (`ntoskrnl.def`)—**zero external C++ WDK installation required**.
    - At `DriverEntry`, loads the exact `v9` `disk_serial` from UEFI Runtime NVRAM (`ExGetFirmwareEnvironmentVariable`) or directly from the unmounted ESP partition (`\Device\HarddiskVolume1..8\EFI\SmbiosSpoofer\uuid.dat` via `ZwOpenFile` + `ZwReadFile`).
    - Attaches a Filter Device Object (`FiDO`) to `\Device\Harddisk0\DR0`..`DR7` via `IoAttachDeviceToDeviceStackSafe` as a safe standalone service (`Start = SYSTEM_START`, `ErrorControl = Ignore`—never risks BSOD `0x7B` if `testsigning` is toggled off).
    - Intercepts `IRP_MJ_DEVICE_CONTROL` completion routines for:
@@ -91,7 +91,7 @@ Because once `winload.efi` calls `ExitBootServices()`, UEFI protocols cease to e
 
 ## 🚀 Comparison: Original C vs. Rust Bare-Metal + Ring 0 Edition
 
-| Capability | Original C/EDK2 ([Acrozi](https://github.com/Acrozi/SmbiosChanger)) | `smbios-spoofer-rs` (`v0.2.0`) |
+| Capability | Original C/EDK2 ([Acrozi](https://github.com/Acrozi/SmbiosChanger)) | `smbios-spoofer-rs` (`v0.2.2`) |
 | :--- | :---: | :---: |
 | **Language & Safety** | C / EDK2 (raw pointer arithmetic) | **Rust (`#![no_std]`, `uefi 0.39` + WDM Ring 0)** |
 | **Installation** | ❌ Manual (requires paid/third-party EasyUEFI) | **✅ 100% Automated (`install.bat` / `install.ps1`)** |
@@ -106,7 +106,7 @@ Because once `winload.efi` calls `ExitBootServices()`, UEFI protocols cease to e
 | **Windows Chainloading** | ❌ Relies on BIOS BootOrder fallback | **✅ Native `bootmgfw.efi` launch with `DevicePath`** |
 | **AMI Aptio Display Bug** | ❌ Text colors ignored (monochrome/gray) | **✅ GOP Framebuffer GUI (RGBx & BGRx auto-detect)** |
 | **Persistence Engine** | ⚠️ Single volume only | **✅ Multi-volume ESP scan (`\EFI\SmbiosSpoofer\uuid.dat` v9)** |
-| **Unit Test Suite & CI** | ❌ None | **✅ 141 Host & Integration Tests + GitHub Actions CI** |
+| **Unit Test Suite & CI** | ❌ None | **✅ Host & Integration Tests + GitHub Actions CI** |
 
 ---
 
@@ -156,7 +156,7 @@ flowchart TD
 | **NVMe Disk (UEFI)** | `EFI_DISK_INFO` + `NVME_PASS_THRU` | `4..24` | 4096-byte `NVMe Identify Controller` `SN` (protocol hook + Admin `PassThru` + DXE page patch) |
 | **NVMe/SATA Disk (Win)**| `smbios-disk-filter.sys` (`Ring 0`) | IOCTL / VPD | `STORAGE_DEVICE_DESCRIPTOR` (`_00000001.` preserved), VPD `0x80`/`0x83`, NVMe Identify & SMART |
 | **SATA / AHCI Disk** | `EFI_DISK_INFO` + `SMART_RCV` | `20..40` | 512-byte `ATA IDENTIFY DEVICE` words `10..19` (**word-swapped ASCII**) |
-| **Network MAC Address**| SNP / `NetworkMode` | — | Locally administered unicast MAC (`StationAddress` + `NetworkMode` RAM patch, enabled by default) |
+| **Network MAC Address**| SNP / `NetworkMode` | — | Optional locally administered unicast MAC (`StationAddress` + `NetworkMode` RAM patch, `-SpoofMac`) |
 
 ---
 
@@ -170,7 +170,7 @@ flowchart TD
 Right-click on **`install.bat`** and select **Run as Administrator** (or execute from an elevated PowerShell):
 
 ```powershell
-# 1-Click: Runs 132 tests, builds .efi + .sys, deploys to ESP & System32, and sets BootOrder #1
+# 1-Click: Runs the full test suite, builds .efi + .sys, deploys to ESP & System32, and sets BootOrder #1
 .\install.ps1
 ```
 
@@ -178,7 +178,7 @@ Right-click on **`install.bat`** and select **Run as Administrator** (or execute
 > **Fast Commands**:
 > - `.\install.ps1 -Mode install-only` : Fast deploy of pre-compiled `smbios-spoofer.efi` + `smbios-disk-filter.sys`.
 > - `.\install.ps1 -Mode install-driver` : Installs, self-signs, and activates the Windows Ring 0 disk filter driver (`smbios-disk-filter.sys`) + enables `testsigning`.
-> - `.\install.ps1 -Headless` : **Ultra-stealth mode** (<100ms boot, zero display output).
+> - `.\install.ps1 -Headless` : **Headless mode** (no display output).
 
 ### 3. Reboot & Enjoy
 Reboot your computer. The UEFI spoofer will execute before Windows, display the GOP dashboard, and chainload Windows Boot Manager, where `smbios-disk-filter.sys` automatically synchronizes the `v9` disk serial.
@@ -197,16 +197,17 @@ After logging back into Windows, verify all SMBIOS, RAM, and Disk identifiers:
 The included [`install.ps1`](install.ps1) script provides an end-to-end management toolkit:
 
 ```powershell
-Syntax: .\install.ps1 [-Mode <install|status|audit|build-only|install-only|install-driver|uninstall-driver|reset-profile|backup-profile|restore-profile|uninstall>]
-                      [-Headless] [-SpoofMac] [-SkipTests] [-UsbDrive <DriveLetter>]
+Syntax: .\install.ps1 [-Mode <install|status|audit|discover|build-only|install-only|install-driver|uninstall-driver|reset-profile|backup-profile|restore-profile|uninstall>]
+                      [-OutputPath <NewJsonPath>] [-Headless] [-SpoofMac] [-SkipTests] [-UsbDrive <DriveLetter>]
 ```
 
 | Mode / Flag | Purpose |
 | :--- | :--- |
 | `-Mode install` *(default)* | Full end-to-end flow: compiles `.efi` + `.sys`, mounts ESP, deploys binaries, and registers `{fwbootmgr}` entry. |
 | `-Mode status` | Inspects current Windows WMI/CIM SMBIOS + Disk identifiers, ESP `v9` profile, and `SmbiosDiskFilter` driver state. |
-| `-Mode audit` | Runs a live Win32 `DeviceIoControl` + WMI + Registry integrity audit (`PhysicalDrive0` IOCTLs `0/2/3/56`, zero factory leak check, cross-vector consistency). |
-| `-Mode build-only` | Executes all 141 tests and compiles `smbios-spoofer.efi` (`61.5 KB`) + `smbios-disk-filter.sys` (`16.5 KB`). |
+| `-Mode audit` | Runs a live Win32 `DeviceIoControl` + WMI + Registry integrity audit (`PhysicalDrive0` properties `0/2/3/50/56`, zero factory leak check, cross-vector consistency). |
+| `-Mode discover` | Runs the read-only Windows SMBIOS/storage format inventory; never installs or patches anything. |
+| `-Mode build-only` | Executes the full test suite and compiles `smbios-spoofer.efi` + `smbios-disk-filter.sys`. |
 | `-Mode install-only` | Deploys already-built `.efi` and `.sys` binaries to the ESP and `System32\drivers`. |
 | `-Mode install-driver` | Enables `testsigning`, self-signs `smbios-disk-filter.sys`, and registers/starts the `SmbiosDiskFilter` kernel service. |
 | `-Mode uninstall-driver`| Stops and removes the `SmbiosDiskFilter` Windows kernel service and deletes `smbios-disk-filter.sys`. |
@@ -214,7 +215,133 @@ Syntax: .\install.ps1 [-Mode <install|status|audit|build-only|install-only|insta
 | `-Mode backup-profile`| Exports `\EFI\SmbiosSpoofer\uuid.dat` from the ESP to `profile-backup.dat`. |
 | `-Mode restore-profile`| Restores `profile-backup.dat` back to `\EFI\SmbiosSpoofer\uuid.dat` on the ESP. |
 | `-Mode uninstall` | Removes the kernel driver, deletes the UEFI boot entry from `bcdedit`, and cleans up the ESP. |
+| `-OutputPath .\discovery.json` | With `discover`, writes a new UTF-8 JSON report; an existing file is never overwritten. |
+| `-Headless` | Builds the UEFI application without the graphical dashboard. |
+| `-SpoofMac` | Enables the optional locally administered unicast MAC spoof. |
+| `-SkipTests` | Skips host tests during a build; use only when the same sources have already passed validation. |
 | `-UsbDrive E:` | Installs the spoofer to a USB flash drive (`E:\EFI\BOOT\BOOTX64.EFI`) for portable use. |
+
+---
+
+## 🔍 Multi-PC Read-Only Discovery
+
+`discover` inventories formats; it does not verify that spoofing works. Use `status` for current identifiers and `audit` for post-spoof integrity checks. Discovery does not install the UEFI application or Windows driver, change a profile, or patch firmware, memory, or disks.
+
+### PowerShell
+
+```powershell
+# Console only; no report file
+.\install.ps1 -Mode discover
+
+# Console plus an explicit new JSON report; existing files are never overwritten
+.\install.ps1 -Mode discover -OutputPath .\discovery.json
+
+# Current Windows identifiers, ESP profile, and driver state
+.\install.ps1 -Mode status
+
+# Live PhysicalDrive0 IOCTL/WMI/Registry post-spoof integrity audit
+.\install.ps1 -Mode audit
+```
+
+### Windows Command Prompt / BAT
+
+Arguments passed to `install.bat` are forwarded directly to PowerShell, and its exit code is preserved:
+
+```bat
+install.bat -Mode discover
+install.bat -Mode discover -OutputPath .\discovery.json
+install.bat -Mode status
+install.bat -Mode audit
+```
+
+Running `install.bat` without arguments opens the interactive installation menu instead of discovery.
+
+### Git Bash / MSYS2 / Cygwin
+
+```bash
+# These options are forwarded to PowerShell
+./install.sh --status
+./install.sh --discover
+
+# audit and OutputPath currently have no install.sh aliases; call PowerShell directly
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Mode audit
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./install.ps1 -Mode discover -OutputPath ./discovery.json
+```
+
+On native Linux, `--discover` exits `2` with an explicit Windows-only message. Unknown Git Bash options also exit `2`; they never fall back to installation. Native Linux `--status` is a separate `dmidecode` path, not the Windows WMI/CIM status report.
+
+### Scope and states
+
+The command reads `RawSMBIOSData` and queries the allowlisted storage properties `0/2/3/49/50/56/57/67/68` on every enumerated `PhysicalDrive`. EPS checksums and UEFI protocols are `NOT_OBSERVABLE_FROM_WINDOWS`. PassThrough and SMART commands are `NOT_PROBED`: no active command is sent. Protocol-specific queries are limited to NVMe Identify Controller; other controllers can therefore be `UNSUPPORTED` without being absent.
+
+| State | Meaning |
+| --- | --- |
+| `OBSERVED` | Data was returned; this alone is not parser support. |
+| `SUPPORTED` | The inspector recognizes the bounded format; it does not imply permission to patch. |
+| `PARTIAL` | Known format with missing or truncated fields. |
+| `MISSING_PARSER` | Valid observed structure without a project parser. |
+| `MALFORMED` | Invalid lengths, offsets, structure headers, or string termination. |
+| `UNSUPPORTED` | The source rejected the property or variant. |
+| `ACCESS_DENIED` | Windows denied access. |
+| `UNAVAILABLE` | API or data unavailable. |
+| `NOT_PROBED` | Active command intentionally not sent. |
+| `NOT_OBSERVABLE_FROM_WINDOWS` | Pre-boot information unavailable from this Windows API. |
+
+### Exit codes, JSON, and privacy
+
+For `discover`, exit `0` means collection completed, including missing parsers; exit `2` means incomplete collection; exit `1` means an internal or report-writing error. The BAT launcher and Git Bash PowerShell route preserve these codes.
+
+| Exit | Discovery result |
+| ---: | --- |
+| `0` | Collection completed; `UNSUPPORTED` and `MISSING_PARSER` observations are allowed. |
+| `1` | Internal failure or JSON report-writing failure, including an existing output file. |
+| `2` | Collection is incomplete, or the native Linux/argument router rejected the request. |
+
+Without `-OutputPath`, no report file is created. With it, the parent directory must already exist and the target must be new: discovery uses create-new semantics, writes UTF-8 without BOM, and never overwrites an existing report.
+
+No serial number, UUID, MAC, GPT identifier, computer name, or raw buffer is printed or saved by `discover`. For observed bytes, JSON contains lengths and SHA-256 hashes only, never the bytes themselves. Provider exception text and external output paths are not copied into the report or console. The separate `status` and `audit` commands are live identifier/integrity inspections and have different output requirements.
+
+Illustrative JSON shape (values abbreviated):
+
+```json
+{
+  "schema_version": 1,
+  "captured_at": "<ISO-8601 timestamp>",
+  "source": "WINDOWS_LIVE",
+  "read_only": true,
+  "collection_incomplete": false,
+  "observations": [
+    {
+      "domain": "SMBIOS",
+      "device": "",
+      "structure_type": 42,
+      "property": null,
+      "ioctl": "",
+      "observed_format": "SMBIOS_STRUCTURE",
+      "format_version": "",
+      "parser_status": "MISSING_PARSER",
+      "reason": "No parser registered for this SMBIOS type",
+      "raw_length": 6,
+      "raw_sha256": "<64 lowercase hexadecimal characters>"
+    }
+  ]
+}
+```
+
+Example console summary — simulated two-disk fixture (counts are fixture-specific, not universal):
+
+```text
+DISCOVER scope=WINDOWS_LIVE read_only=true
+  MISSING_PARSER=1
+  NOT_OBSERVABLE_FROM_WINDOWS=2
+  NOT_PROBED=16
+  OBSERVED=1
+  SUPPORTED=2
+  UNSUPPORTED=16
+SUMMARY observations=38 disks=2 incomplete=False
+```
+
+Offline fixtures and injected providers validate parsing, routing, exit codes, and privacy mechanics only. They do not validate physical firmware/controller coverage; reports from multiple PCs are still required. Discovery is Windows-only in this version and is not a UEFI runtime audit or a hardware spoofing validation.
 
 ---
 
@@ -224,17 +351,17 @@ Syntax: .\install.ps1 [-Mode <install|status|audit|build-only|install-only|insta
 # 1. Add UEFI cross-compilation target
 rustup target add x86_64-unknown-uefi
 
-# 2. Run all unit & integration tests on host (132 tests)
+# 2. Run all unit & integration tests on host
 cargo test --target x86_64-pc-windows-msvc
 
 # 3. Check code formatting and linter on both UEFI and Windows WDM driver crates
 cargo clippy --target x86_64-unknown-uefi -- -D warnings
 cargo clippy --manifest-path driver/Cargo.toml --target x86_64-pc-windows-msvc -- -D warnings
 
-# 4. Build optimized UEFI release binary (60 KB)
+# 4. Build optimized UEFI release binary
 cargo build --release --target x86_64-unknown-uefi
 
-# 5. Build optimized Windows Kernel WDM Disk Filter Driver (8.5 KB)
+# 5. Build optimized Windows Kernel WDM Disk Filter Driver
 cargo build --release --manifest-path driver/Cargo.toml --target x86_64-pc-windows-msvc
 ```
 
@@ -247,7 +374,7 @@ smbios-spoofer-rs/
 ├── .cargo/
 │   └── config.toml          # Custom target configs & compiler optimization flags
 ├── .github/workflows/
-│   └── ci.yml               # GitHub Actions CI (Clippy, 132 Host Tests, UEFI & WDM Driver builds)
+│   └── ci.yml               # GitHub Actions CI (formatting, Clippy, host tests, installer tests & release builds)
 ├── driver/
 │   ├── Cargo.toml           # Standalone #![no_std] Windows Kernel WDM driver manifest
 │   ├── build.rs             # Zero-WDK build script (synthesizes ntoskrnl.lib via MSVC lib.exe)
@@ -269,9 +396,14 @@ smbios-spoofer-rs/
 │   ├── utils.rs             # Hardware TSC/RTC RNG, RFC 4122 mixed-endian UUID & vendor logic
 │   ├── spoof_disk.rs        # UEFI NVMe / SATA / SCSI disk spoofer (EFI_DISK_INFO + NVME_PASS_THRU)
 │   ├── win_disk_patch.rs    # Shared Windows Storage IOCTL buffer patchers (NVMe/ATA/SCSI/VPD)
-│   ├── spoof_net.rs         # Default MAC address spoofer via UEFI SNP + NetworkMode RAM patch
+│   ├── spoof_net.rs         # Optional MAC address spoofer via UEFI SNP + NetworkMode RAM patch
 │   └── agentic.rs           # Optional autonomous decision engine (gated behind feature flag)
+├── tools/
+│   └── discover.ps1         # Read-only SMBIOS/storage inventory and Win32 providers
 ├── tests/
+│   ├── discovery_tests.ps1  # Offline fixtures, privacy and orchestration tests
+│   ├── install_sh_tests.py  # Isolated shell routing tests
+│   ├── driver_lifetime_tests.py
 │   └── utils_tests.rs       # Host test harness verifying format-matching and UUID encoding
 ├── install.bat              # 1-Click double-clickable Windows launcher with automatic UAC elevation
 ├── install.ps1              # Core PowerShell automation engine (ESP mountvol + bcdedit + WDM driver)

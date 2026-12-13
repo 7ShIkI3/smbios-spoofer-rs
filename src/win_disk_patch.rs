@@ -77,9 +77,104 @@ pub const TAG_SMART_RCV_DRIVE_DATA: u8 = 6;
 pub const TAG_ATA_PASS_THROUGH: u8 = 7;
 pub const TAG_SCSI_PASS_THROUGH: u8 = 8;
 pub const TAG_STORAGE_DEVICE_UNIQUE_ID: u8 = 9;
-pub const TAG_GENERIC_SUBSTRING_SCAN: u8 = 10;
 pub const TAG_SCSI_MINIPORT: u8 = 11;
 pub const TAG_SCSI_GET_INQUIRY_DATA: u8 = 12;
+
+fn read_u16_at(buf: &[u8], offset: usize) -> Option<u16> {
+    let bytes = buf.get(offset..offset.checked_add(2)?)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_u32_at(buf: &[u8], offset: usize) -> Option<u32> {
+    let bytes = buf.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn is_target_storage_protocol_command(buf: &[u8]) -> bool {
+    if buf.len() < 80 || read_u32_at(buf, 0) == Some(0) {
+        return false;
+    }
+    let Some(struct_len) = read_u32_at(buf, 4).map(|value| value as usize) else {
+        return false;
+    };
+    let Some(command_len) = read_u32_at(buf, 24).map(|value| value as usize) else {
+        return false;
+    };
+    let Some(from_len) = read_u32_at(buf, 36).map(|value| value as usize) else {
+        return false;
+    };
+    let Some(from_offset) = read_u32_at(buf, 52).map(|value| value as usize) else {
+        return false;
+    };
+    let minimum_len = 80usize.saturating_add(command_len);
+    if struct_len < minimum_len || struct_len > buf.len() || from_offset < minimum_len {
+        return false;
+    }
+
+    match read_u32_at(buf, 8) {
+        Some(PROTOCOL_TYPE_NVME) => {
+            command_len == 64
+                && from_len >= 4096
+                && buf.get(80) == Some(&0x06)
+                && read_u32_at(buf, 96) == Some(1)
+        }
+        Some(PROTOCOL_TYPE_ATA) => {
+            command_len == 8 && from_len >= 512 && buf.get(86) == Some(&0xEC)
+        }
+        _ => false,
+    }
+}
+
+fn is_smart_identify_request(buf: &[u8]) -> bool {
+    buf.len() >= 24 && read_u32_at(buf, 0).is_some_and(|size| size >= 512) && buf[10] == 0xEC
+}
+
+fn ata_pass_through_target(buf: &[u8]) -> Option<usize> {
+    let struct_len = read_u16_at(buf, 0)? as usize;
+    let (data_offset, task_file_offset) = match struct_len {
+        40 => (read_u32_at(buf, 20)? as usize, 32usize),
+        48 => (
+            u64::from_le_bytes(buf.get(24..32)?.try_into().ok()?) as usize,
+            40usize,
+        ),
+        _ => return None,
+    };
+    if buf.len() < struct_len
+        || read_u32_at(buf, 8)? < 512
+        || buf.get(task_file_offset + 6) != Some(&0xEC)
+        || data_offset < struct_len
+        || data_offset > buf.len().checked_sub(512)?
+    {
+        return None;
+    }
+    Some(data_offset)
+}
+
+fn scsi_pass_through_target(buf: &[u8]) -> Option<(usize, u8)> {
+    let struct_len = read_u16_at(buf, 0)? as usize;
+    let (data_offset, cdb_offset) = match struct_len {
+        44 => (read_u32_at(buf, 20)? as usize, 28usize),
+        56 => (
+            u64::from_le_bytes(buf.get(24..32)?.try_into().ok()?) as usize,
+            36usize,
+        ),
+        _ => return None,
+    };
+    if buf.len() < struct_len
+        || buf.get(6) != Some(&6)
+        || buf.get(8) != Some(&1)
+        || read_u32_at(buf, 9)? < 4
+        || buf.get(cdb_offset) != Some(&0x12)
+        || buf.get(cdb_offset + 1) != Some(&1)
+    {
+        return None;
+    }
+    let page = *buf.get(cdb_offset + 2)?;
+    if page != 0x80 && page != 0x83 {
+        return None;
+    }
+    Some((data_offset, page))
+}
 
 /// Inspects an incoming `IRP_MJ_DEVICE_CONTROL` request (`io_control_code` and `system_buffer`)
 /// BEFORE the lower driver overwrites `SystemBuffer`, and returns the completion tag (`TAG_*`)
@@ -104,28 +199,57 @@ pub fn classify_ioctl_request(io_control_code: u32, input_buf: &[u8]) -> u8 {
                 STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY
                 | STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY
                 | STORAGE_ADAPTER_PROTOCOL_SPECIFIC_PROPERTY_EX
-                | STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY_EX => TAG_STORAGE_PROTOCOL_DESCRIPTOR,
+                | STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY_EX => {
+                    if input_buf.len() < 48
+                        || read_u32_at(input_buf, 12) != Some(PROTOCOL_DATA_TYPE_IDENTIFY)
+                    {
+                        return TAG_NONE;
+                    }
+                    match read_u32_at(input_buf, 8) {
+                        Some(PROTOCOL_TYPE_NVME) if read_u32_at(input_buf, 16) == Some(1) => {
+                            TAG_STORAGE_PROTOCOL_DESCRIPTOR
+                        }
+                        Some(PROTOCOL_TYPE_ATA) => TAG_STORAGE_PROTOCOL_DESCRIPTOR,
+                        _ => TAG_NONE,
+                    }
+                }
                 STORAGE_ADAPTER_SERIAL_NUMBER_PROPERTY => TAG_STORAGE_ADAPTER_SERIAL,
                 STORAGE_DEVICE_MANAGEMENT_STATUS_PROPERTY => TAG_NONE,
-                _ => TAG_GENERIC_SUBSTRING_SCAN,
+                _ => TAG_NONE,
             }
         }
         IOCTL_STORAGE_PROTOCOL_COMMAND | IOCTL_STORAGE_PROTOCOL_COMMAND_ALT => {
-            TAG_STORAGE_PROTOCOL_COMMAND
-        }
-        SMART_RCV_DRIVE_DATA => TAG_SMART_RCV_DRIVE_DATA,
-        IOCTL_ATA_PASS_THROUGH | IOCTL_ATA_PASS_THROUGH_DIRECT => TAG_ATA_PASS_THROUGH,
-        IOCTL_SCSI_PASS_THROUGH | IOCTL_SCSI_PASS_THROUGH_DIRECT => TAG_SCSI_PASS_THROUGH,
-        IOCTL_SCSI_MINIPORT => TAG_SCSI_MINIPORT,
-        IOCTL_SCSI_GET_INQUIRY_DATA => TAG_SCSI_GET_INQUIRY_DATA,
-        _ => {
-            // If METHOD_BUFFERED (low 2 bits == 0), allow substring scan on completion
-            if (io_control_code & 0x3) == 0 {
-                TAG_GENERIC_SUBSTRING_SCAN
+            if is_target_storage_protocol_command(input_buf) {
+                TAG_STORAGE_PROTOCOL_COMMAND
             } else {
                 TAG_NONE
             }
         }
+        SMART_RCV_DRIVE_DATA => {
+            if is_smart_identify_request(input_buf) {
+                TAG_SMART_RCV_DRIVE_DATA
+            } else {
+                TAG_NONE
+            }
+        }
+        IOCTL_ATA_PASS_THROUGH => {
+            if ata_pass_through_target(input_buf).is_some() {
+                TAG_ATA_PASS_THROUGH
+            } else {
+                TAG_NONE
+            }
+        }
+        IOCTL_SCSI_PASS_THROUGH => {
+            if scsi_pass_through_target(input_buf).is_some() {
+                TAG_SCSI_PASS_THROUGH
+            } else {
+                TAG_NONE
+            }
+        }
+        // These vendor/container formats do not retain a standardized target CDB.
+        IOCTL_SCSI_MINIPORT | IOCTL_SCSI_GET_INQUIRY_DATA => TAG_NONE,
+        // DIRECT variants use external data buffers; never reinterpret their pointers as offsets.
+        _ => TAG_NONE,
     }
 }
 
@@ -145,13 +269,13 @@ pub fn patch_ioctl_output_by_tag(
             patch_storage_protocol_descriptor_with_seed(buf, new_serial, seed)
         }
         TAG_STORAGE_ADAPTER_SERIAL => patch_storage_adapter_serial_number(buf, new_serial),
-        TAG_STORAGE_PROTOCOL_COMMAND => patch_storage_protocol_command_with_seed(buf, new_serial, seed),
+        TAG_STORAGE_PROTOCOL_COMMAND => {
+            patch_storage_protocol_command_with_seed(buf, new_serial, seed)
+        }
         TAG_SMART_RCV_DRIVE_DATA => patch_smart_rcv_drive_data(buf, new_serial),
         TAG_ATA_PASS_THROUGH => patch_ata_pass_through(buf, new_serial),
         TAG_SCSI_PASS_THROUGH => patch_scsi_pass_through_with_seed(buf, new_serial, seed),
         TAG_STORAGE_DEVICE_UNIQUE_ID => patch_storage_device_unique_id(buf, new_serial, seed),
-        TAG_SCSI_MINIPORT => patch_scsi_miniport(buf, new_serial),
-        TAG_SCSI_GET_INQUIRY_DATA => patch_scsi_get_inquiry_data(buf, new_serial),
         _ => false,
     }
 }
@@ -197,9 +321,7 @@ fn find_stornvme_nsid_suffix(s: &[u8]) -> Option<usize> {
     }
     let suffix_start = s.len() - 10;
     let suffix = &s[suffix_start..];
-    if suffix[0] == b'_'
-        && suffix[9] == b'.'
-        && suffix[1..9].iter().all(|&c| c.is_ascii_hexdigit())
+    if suffix[0] == b'_' && suffix[9] == b'.' && suffix[1..9].iter().all(|&c| c.is_ascii_hexdigit())
     {
         return Some(suffix_start);
     }
@@ -279,10 +401,7 @@ pub fn patch_storage_device_descriptor(buf: &mut [u8], new_serial: &[u8; 20]) ->
         return false;
     }
 
-    patch_ascii_serial_slice(
-        &mut buf[serial_offset..serial_offset + str_len],
-        new_serial,
-    )
+    patch_ascii_serial_slice(&mut buf[serial_offset..serial_offset + str_len], new_serial)
 }
 
 /// Deterministically mutates a binary EUI-64 (8B) or NGUID (16B) slice in-place while preserving
@@ -365,9 +484,7 @@ pub fn patch_storage_device_id_descriptor(
                     patch_ascii_serial_slice(id_slice, new_serial);
                 }
                 patched = true;
-            } else if code_set == 1
-                && mutate_binary_identifier_slice(id_slice, new_serial, seed)
-            {
+            } else if code_set == 1 && mutate_binary_identifier_slice(id_slice, new_serial, seed) {
                 patched = true;
             }
         }
@@ -389,11 +506,7 @@ pub fn patch_storage_device_id_descriptor(
 /// - `8..12`: `StorageDeviceIdOffset: u32` -> embedded `STORAGE_DEVICE_ID_DESCRIPTOR` (VPD 0x83)
 /// - `12..16`: `StorageDeviceOffset: u32` -> embedded `STORAGE_DEVICE_DESCRIPTOR`
 /// - `16..20`: `DriveLayoutSignatureOffset: u32` (intentionally NEVER modified to protect GPT/BCD!)
-pub fn patch_storage_device_unique_id(
-    buf: &mut [u8],
-    new_serial: &[u8; 20],
-    seed: u64,
-) -> bool {
+pub fn patch_storage_device_unique_id(buf: &mut [u8], new_serial: &[u8; 20], seed: u64) -> bool {
     if buf.len() < 20 {
         return false;
     }
@@ -436,13 +549,14 @@ pub fn patch_storage_protocol_descriptor(buf: &mut [u8], new_serial: &[u8; 20]) 
 pub fn patch_storage_protocol_descriptor_with_seed(
     buf: &mut [u8],
     new_serial: &[u8; 20],
-    seed: u64,
+    _seed: u64,
 ) -> bool {
     if buf.len() < 48 {
         return false;
     }
     let protocol_type = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
     let data_type = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let request_value = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
     let data_offset = u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]) as usize;
     let data_len = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) as usize;
 
@@ -457,39 +571,47 @@ pub fn patch_storage_protocol_descriptor_with_seed(
     }
 
     if protocol_type == PROTOCOL_TYPE_NVME {
-        if abs_offset + 64 <= buf.len() && data_len >= 64 {
+        if request_value == 1 && abs_offset + 64 <= buf.len() && data_len >= 4096 {
             let ident = &mut buf[abs_offset..];
-            // IMPORTANT: Verify BOTH `SN` (4..24) AND `MN` (24..64) are printable ASCII!
-            // On Intel RST VMD (`iaStorVD.sys`), `StorageDeviceProtocolSpecificProperty (50)` returns
-            // NVMe Identify Namespace (`CNS=0`, where 0..24 is `NSZE`/`NCAP`/`NUSE` LBA capacity and
-            // 24..64 is binary 0x00) even when `ProtocolDataRequestValue == 1`. Checking both `SN` and
-            // `MN` guarantees we never corrupt `NSZE`/`NCAP`/`NUSE` on Identify Namespace!
+            // Printable SN+MN plus CNS=1 are required before touching Identify Controller.
             if is_printable_ascii(&ident[4..24]) && is_printable_ascii(&ident[24..64]) {
                 patch_ascii_serial_slice(&mut ident[4..24], new_serial);
                 return true;
             }
-            // If this is NVMe Identify Namespace (`CNS=0`, 4096B with binary fields at 24..64),
-            // deterministically mutate `NGUID` (`104..120`) and `EUI64` (`120..128`) if populated.
-            if ident.len() >= 128 && data_len >= 128 {
-                let mut ns_patched = false;
-                if mutate_binary_identifier_slice(&mut ident[104..120], new_serial, seed) {
-                    ns_patched = true;
-                }
-                if mutate_binary_identifier_slice(&mut ident[120..128], new_serial, seed) {
-                    ns_patched = true;
-                }
-                return ns_patched;
-            }
         }
-    } else if protocol_type == PROTOCOL_TYPE_ATA
-        && abs_offset + 40 <= buf.len()
-        && data_len >= 40
+    } else if protocol_type == PROTOCOL_TYPE_ATA && abs_offset + 512 <= buf.len() && data_len >= 512
     {
         write_ata_word_swapped(&mut buf[abs_offset + 20..abs_offset + 40], new_serial);
         return true;
     }
 
     false
+}
+
+fn valid_utf16_serial_len(wchar_bytes: &[u8]) -> Option<usize> {
+    if wchar_bytes.len() != 256 {
+        return None;
+    }
+    let mut offset = 0usize;
+    while offset < 128 {
+        let unit = u16::from_le_bytes([wchar_bytes[offset * 2], wchar_bytes[offset * 2 + 1]]);
+        if unit == 0 {
+            return Some(offset);
+        }
+        if (0xD800..=0xDBFF).contains(&unit) {
+            let next = wchar_bytes.get(offset * 2 + 2..offset * 2 + 4)?;
+            let low = u16::from_le_bytes([next[0], next[1]]);
+            if !(0xDC00..=0xDFFF).contains(&low) {
+                return None;
+            }
+            offset += 2;
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return None;
+        } else {
+            offset += 1;
+        }
+    }
+    None
 }
 
 /// 1D. Patches `STORAGE_ADAPTER_SERIAL_NUMBER` (`IOCTL_STORAGE_QUERY_PROPERTY`, `PropertyId = 57`).
@@ -504,20 +626,14 @@ pub fn patch_storage_adapter_serial_number(buf: &mut [u8], new_serial: &[u8; 20]
     }
     let version = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    if version != 264 || size < 264 {
+    if version != 264 || size < 264 || size as usize > buf.len() {
         return false;
     }
 
     let wchar_bytes = &mut buf[8..264];
-    let mut char_len = 0usize;
-    while char_len < 127 {
-        let lo = wchar_bytes[char_len * 2];
-        let hi = wchar_bytes[char_len * 2 + 1];
-        if lo == 0 && hi == 0 {
-            break;
-        }
-        char_len += 1;
-    }
+    let Some(char_len) = valid_utf16_serial_len(wchar_bytes) else {
+        return false;
+    };
     if char_len == 0 {
         return false;
     }
@@ -539,8 +655,9 @@ pub fn patch_storage_adapter_serial_number(buf: &mut [u8], new_serial: &[u8; 20]
 ///
 /// Layout (`ntddstor.h`):
 /// - `8..12`: `ProtocolType: u32` (`2 = ProtocolTypeAta`, `3 = ProtocolTypeNvme`)
-/// - `32..36`: `DataFromDeviceTransferLength: u32`
-/// - `48..52`: `DataFromDeviceBufferOffset: u32`
+/// - `36..40`: `DataFromDeviceTransferLength: u32`
+/// - `52..56`: `DataFromDeviceBufferOffset: u32`
+/// - `80..`: `Command` (ATA `CurrentTaskFile[6]` must be `0xEC` for `IDENTIFY DEVICE`)
 pub fn patch_storage_protocol_command(buf: &mut [u8], new_serial: &[u8; 20]) -> bool {
     patch_storage_protocol_command_with_seed(buf, new_serial, 0x534D_4249)
 }
@@ -548,37 +665,31 @@ pub fn patch_storage_protocol_command(buf: &mut [u8], new_serial: &[u8; 20]) -> 
 pub fn patch_storage_protocol_command_with_seed(
     buf: &mut [u8],
     new_serial: &[u8; 20],
-    seed: u64,
+    _seed: u64,
 ) -> bool {
-    if buf.len() < 56 {
+    if !is_target_storage_protocol_command(buf) {
         return false;
     }
-    let protocol_type = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
-    let from_len = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]) as usize;
-    let from_offset = u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]) as usize;
-
-    if from_offset < 52 || from_offset >= buf.len() {
+    let Some(protocol_type) = read_u32_at(buf, 8) else {
+        return false;
+    };
+    let Some(from_len) = read_u32_at(buf, 36).map(|value| value as usize) else {
+        return false;
+    };
+    let Some(from_offset) = read_u32_at(buf, 52).map(|value| value as usize) else {
+        return false;
+    };
+    if from_offset > buf.len().saturating_sub(from_len) {
         return false;
     }
 
-    if protocol_type == PROTOCOL_TYPE_NVME && from_len >= 64 && from_offset + 64 <= buf.len() {
-        let data = &mut buf[from_offset..];
+    if protocol_type == PROTOCOL_TYPE_NVME {
+        let data = &mut buf[from_offset..from_offset + from_len];
         if is_printable_ascii(&data[4..24]) && is_printable_ascii(&data[24..64]) {
             patch_ascii_serial_slice(&mut data[4..24], new_serial);
             return true;
         }
-        if data.len() >= 128 && from_len >= 128 {
-            let mut ns_patched = false;
-            if mutate_binary_identifier_slice(&mut data[104..120], new_serial, seed) {
-                ns_patched = true;
-            }
-            if mutate_binary_identifier_slice(&mut data[120..128], new_serial, seed) {
-                ns_patched = true;
-            }
-            return ns_patched;
-        }
-    } else if protocol_type == PROTOCOL_TYPE_ATA && from_len >= 40 && from_offset + 40 <= buf.len()
-    {
+    } else if protocol_type == PROTOCOL_TYPE_ATA {
         write_ata_word_swapped(&mut buf[from_offset + 20..from_offset + 40], new_serial);
         return true;
     }
@@ -592,8 +703,7 @@ pub fn patch_storage_protocol_command_with_seed(
 /// - `4..16`: `DriverStatus: DRIVERSTATUS` (12 bytes)
 /// - `16..528`: `bBuffer: [u8; 512]` (ATA `IDENTIFY DEVICE` sector; serial at `bBuffer[20..40]`)
 pub fn patch_smart_rcv_drive_data(buf: &mut [u8], new_serial: &[u8; 20]) -> bool {
-    // Offset 16 + 40 = 56 bytes minimum
-    if buf.len() < 56 {
+    if buf.len() < 528 || read_u32_at(buf, 0).is_none_or(|size| size < 512) {
         return false;
     }
     write_ata_word_swapped(&mut buf[36..56], new_serial);
@@ -602,38 +712,18 @@ pub fn patch_smart_rcv_drive_data(buf: &mut [u8], new_serial: &[u8; 20]) -> bool
 
 /// 4. Patches `ATA_PASS_THROUGH_EX` (`IOCTL_ATA_PASS_THROUGH`, 64-bit & 32-bit WOW64 layouts).
 ///
-/// Layout (`ntddscsi.h` on x64: `Length == 48`, `DataBufferOffset` `u64` at `24..32`;
-/// on 32-bit WOW64: `Length == 40`, `DataBufferOffset` `u32` at `20..24`):
+/// Layout (`ntddscsi.h`): `DataTransferLength` is at `8..12` on both ABIs.
+/// On x64, `Length == 48`, `DataBufferOffset` (`u64`) is at `24..32`, and
+/// `CurrentTaskFile` at `40..48`; on 32-bit WOW64, `Length == 40`,
+/// `DataBufferOffset` (`u32`) is at `20..24`, and `CurrentTaskFile` at `32..40`.
 pub fn patch_ata_pass_through(buf: &mut [u8], new_serial: &[u8; 20]) -> bool {
-    if buf.len() < 40 {
-        return false;
-    }
-    let struct_len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    let transfer_len = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
-    // Also support legacy tests where transfer_len was placed at 16..20
-    let transfer_len_alt = if buf.len() >= 20 {
-        u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize
-    } else {
-        0
-    };
-    let eff_transfer = core::cmp::max(transfer_len, transfer_len_alt);
-
-    let data_offset = if struct_len == 40 {
-        u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize
-    } else if buf.len() >= 32 {
-        u64::from_le_bytes([
-            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-        ]) as usize
-    } else {
+    let Some(data_offset) = ata_pass_through_target(buf) else {
         return false;
     };
-
-    if eff_transfer >= 512 && data_offset >= 40 && data_offset + 40 <= buf.len() {
-        let sector = &mut buf[data_offset..];
-        if is_printable_ascii(&sector[20..40]) {
-            write_ata_word_swapped(&mut sector[20..40], new_serial);
-            return true;
-        }
+    let sector = &mut buf[data_offset..data_offset + 512];
+    if is_printable_ascii(&sector[20..40]) {
+        write_ata_word_swapped(&mut sector[20..40], new_serial);
+        return true;
     }
     false
 }
@@ -647,36 +737,19 @@ pub fn patch_scsi_pass_through(buf: &mut [u8], new_serial: &[u8; 20]) -> bool {
     patch_scsi_pass_through_with_seed(buf, new_serial, 0x534D_4249)
 }
 
-pub fn patch_scsi_pass_through_with_seed(
-    buf: &mut [u8],
-    new_serial: &[u8; 20],
-    seed: u64,
-) -> bool {
-    if buf.len() < 48 {
+pub fn patch_scsi_pass_through_with_seed(buf: &mut [u8], new_serial: &[u8; 20], seed: u64) -> bool {
+    let Some((data_offset, page)) = scsi_pass_through_target(buf) else {
         return false;
-    }
-    let struct_len = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-    let data_offset = if struct_len == 44 {
-        u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]) as usize
-    } else {
-        let off_24 = u64::from_le_bytes([
-            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
-        ]) as usize;
-        if off_24 >= 44 && off_24 + 4 <= buf.len() {
-            off_24
-        } else if buf.len() >= 40 {
-            u64::from_le_bytes([
-                buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
-            ]) as usize
-        } else {
-            0
-        }
     };
-
-    if data_offset < 44 || data_offset + 4 > buf.len() {
+    let struct_len = read_u16_at(buf, 0).unwrap_or(0) as usize;
+    if data_offset < struct_len || data_offset > buf.len().saturating_sub(4) {
         return false;
     }
-    patch_scsi_vpd_inquiry_with_seed(&mut buf[data_offset..], new_serial, seed)
+    let inquiry = &mut buf[data_offset..];
+    if inquiry[1] != page {
+        return false;
+    }
+    patch_scsi_vpd_inquiry_with_seed(inquiry, new_serial, seed)
 }
 
 /// Patches a raw SCSI `INQUIRY` response buffer (VPD Page `0x80` Unit Serial Number,
@@ -685,11 +758,7 @@ pub fn patch_scsi_vpd_inquiry(inq: &mut [u8], new_serial: &[u8; 20]) -> bool {
     patch_scsi_vpd_inquiry_with_seed(inq, new_serial, 0x534D_4249)
 }
 
-pub fn patch_scsi_vpd_inquiry_with_seed(
-    inq: &mut [u8],
-    new_serial: &[u8; 20],
-    seed: u64,
-) -> bool {
+pub fn patch_scsi_vpd_inquiry_with_seed(inq: &mut [u8], new_serial: &[u8; 20], seed: u64) -> bool {
     if inq.len() < 8 {
         return false;
     }
@@ -727,9 +796,7 @@ pub fn patch_scsi_vpd_inquiry_with_seed(
                     patch_ascii_serial_slice(id_slice, new_serial);
                 }
                 patched = true;
-            } else if code_set == 1
-                && mutate_binary_identifier_slice(id_slice, new_serial, seed)
-            {
+            } else if code_set == 1 && mutate_binary_identifier_slice(id_slice, new_serial, seed) {
                 patched = true;
             }
             desc_off = id_start + id_len;
@@ -825,71 +892,6 @@ pub fn patch_scsi_get_inquiry_data(buf: &mut [u8], new_serial: &[u8; 20]) -> boo
     patched
 }
 
-/// Scans `buf` for any ASCII or UTF-16LE occurrences of the original disk serial prefix
-/// (`orig_serial` trimmed of trailing spaces) and replaces them in-place with `new_serial`
-/// using the exact same `non_space_spoof_char_at` character mapping as `overwrite_preserving_spaces`.
-///
-/// This catches `StorageDeviceUniqueIdProperty (3)`, `\Device\Spaceport` (`Get-PhysicalDisk`),
-/// and custom vendor IOCTLs that embed the factory serial inside composite descriptors.
-pub fn patch_buffer_occurrences_ascii_and_utf16(
-    buf: &mut [u8],
-    orig_serial: &[u8; 20],
-    new_serial: &[u8; 20],
-) -> bool {
-    // Compute trimmed non-space length of `orig_serial`
-    let mut orig_len = orig_serial.len();
-    while orig_len > 0 && (orig_serial[orig_len - 1] == b' ' || orig_serial[orig_len - 1] == 0) {
-        orig_len -= 1;
-    }
-    if orig_len < 6 || buf.len() < orig_len {
-        return false;
-    }
-
-    let orig_prefix = &orig_serial[..orig_len];
-    let mut patched = false;
-
-    // 1. Scan for ASCII occurrences of `orig_prefix`
-    let mut i = 0usize;
-    while i + orig_len <= buf.len() {
-        if &buf[i..i + orig_len] == orig_prefix {
-            for k in 0..orig_len {
-                buf[i + k] = non_space_spoof_char_at(new_serial, k);
-            }
-            patched = true;
-            i += orig_len;
-        } else {
-            i += 1;
-        }
-    }
-
-    // 2. Scan for UTF-16LE occurrences of `orig_prefix` (`2 * orig_len` bytes)
-    let utf16_len = orig_len * 2;
-    if buf.len() >= utf16_len {
-        let mut j = 0usize;
-        while j + utf16_len <= buf.len() {
-            let mut matches = true;
-            for k in 0..orig_len {
-                if buf[j + k * 2] != orig_prefix[k] || buf[j + k * 2 + 1] != 0 {
-                    matches = false;
-                    break;
-                }
-            }
-            if matches {
-                for k in 0..orig_len {
-                    buf[j + k * 2] = non_space_spoof_char_at(new_serial, k);
-                    buf[j + k * 2 + 1] = 0;
-                }
-                patched = true;
-                j += utf16_len;
-            } else {
-                j += 1;
-            }
-        }
-    }
-
-    patched
-}
-
 #[inline]
 fn write_ata_word_swapped(dst_20: &mut [u8], new_serial: &[u8; 20]) {
     for i in (0..20).step_by(2) {
@@ -915,6 +917,95 @@ fn is_printable_ascii(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NEW_SERIAL: &[u8; 20] = b"CA54N299714909Q56   ";
+
+    fn protocol_command(protocol: u32, opcode: u8, cns: u32) -> Vec<u8> {
+        let command_len = if protocol == PROTOCOL_TYPE_NVME {
+            64usize
+        } else {
+            8usize
+        };
+        let transfer_len = if protocol == PROTOCOL_TYPE_NVME {
+            4096usize
+        } else {
+            512usize
+        };
+        let data_offset = 144usize;
+        let mut buf = vec![0u8; data_offset + transfer_len];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&((80 + command_len) as u32).to_le_bytes());
+        buf[8..12].copy_from_slice(&protocol.to_le_bytes());
+        buf[24..28].copy_from_slice(&(command_len as u32).to_le_bytes());
+        buf[36..40].copy_from_slice(&(transfer_len as u32).to_le_bytes());
+        buf[52..56].copy_from_slice(&(data_offset as u32).to_le_bytes());
+        if protocol == PROTOCOL_TYPE_NVME {
+            buf[80] = opcode;
+            buf[96..100].copy_from_slice(&cns.to_le_bytes());
+            buf[data_offset + 4..data_offset + 24].copy_from_slice(b"CDA7N706410107T15   ");
+            buf[data_offset + 24..data_offset + 64]
+                .copy_from_slice(b"HFM001TD3JX013N                         ");
+        } else {
+            buf[86] = opcode;
+            buf[data_offset + 20..data_offset + 40].copy_from_slice(b"CDA7N706410107T15   ");
+            buf[data_offset + 54..data_offset + 94]
+                .copy_from_slice(b"HFM001TD3JX013N                         ");
+        }
+        buf
+    }
+
+    fn scsi_pass_through(struct_len: u16, opcode: u8, evpd: u8, page: u8) -> Vec<u8> {
+        let data_offset = 64usize;
+        let mut buf = vec![0u8; 128];
+        buf[0..2].copy_from_slice(&struct_len.to_le_bytes());
+        buf[6] = 6;
+        buf[8] = 1;
+        buf[9..13].copy_from_slice(&64u32.to_le_bytes());
+        let cdb_offset = if struct_len == 44 { 28usize } else { 36usize };
+        if struct_len == 44 {
+            buf[20..24].copy_from_slice(&(data_offset as u32).to_le_bytes());
+        } else {
+            buf[24..32].copy_from_slice(&(data_offset as u64).to_le_bytes());
+        }
+        buf[cdb_offset] = opcode;
+        buf[cdb_offset + 1] = evpd;
+        buf[cdb_offset + 2] = page;
+        buf[data_offset + 1] = page;
+        if page == 0x80 {
+            buf[data_offset + 3] = 20;
+            buf[data_offset + 4..data_offset + 24].copy_from_slice(b"CDA7N706410107T15   ");
+        } else if page == 0x83 {
+            buf[data_offset + 2..data_offset + 4].copy_from_slice(&24u16.to_be_bytes());
+            buf[data_offset + 4] = 2;
+            buf[data_offset + 7] = 20;
+            buf[data_offset + 8..data_offset + 28].copy_from_slice(b"CDA7N706410107T15   ");
+        } else {
+            buf[data_offset + 4..data_offset + 24].copy_from_slice(b"CANARY-NON-TARGET!!!");
+        }
+        buf
+    }
+
+    #[test]
+    fn test_unknown_property_and_ioctl_are_never_classified_for_mutation() {
+        let unknown_property = [0xE7, 0x03, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            classify_ioctl_request(IOCTL_STORAGE_QUERY_PROPERTY, &unknown_property),
+            TAG_NONE
+        );
+        assert_eq!(classify_ioctl_request(0x0022_2000, &[]), TAG_NONE);
+    }
+
+    #[test]
+    fn test_direct_passthrough_variants_require_dedicated_buffer_handling() {
+        assert_eq!(
+            classify_ioctl_request(IOCTL_ATA_PASS_THROUGH_DIRECT, &[]),
+            TAG_NONE
+        );
+        assert_eq!(
+            classify_ioctl_request(IOCTL_SCSI_PASS_THROUGH_DIRECT, &[]),
+            TAG_NONE
+        );
+    }
 
     #[test]
     fn test_patch_storage_device_descriptor_stornvme_format() {
@@ -1001,38 +1092,19 @@ mod tests {
         buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // Version
         buf[4..8].copy_from_slice(&total_size.to_le_bytes()); // Size
         buf[8..12].copy_from_slice(&1u32.to_le_bytes()); // NumberOfIdentifiers = 1
-        // STORAGE_IDENTIFIER at offset 12:
+                                                         // STORAGE_IDENTIFIER at offset 12:
         buf[12..16].copy_from_slice(&2u32.to_le_bytes()); // CodeSet = 2 (Ascii)
         buf[20..22].copy_from_slice(&68u16.to_le_bytes()); // IdentifierSize = 68
         buf[28..28 + 68].copy_from_slice(vpd_str);
 
         let new_serial = b"YF0W826954803M86Y   ";
-        assert!(patch_storage_device_id_descriptor(&mut buf, new_serial, 0x9999));
+        assert!(patch_storage_device_id_descriptor(
+            &mut buf, new_serial, 0x9999
+        ));
         assert_eq!(
             &buf[28..28 + 68],
             b"1C5CHFM001TD3JX013N                         0001YF0W826954803M86Y   "
         );
-    }
-
-    #[test]
-    fn test_patch_buffer_occurrences_ascii_and_utf16() {
-        let orig = b"CDA7N706410107T15   ";
-        let spoof = b"YF0W826954803M86Y   ";
-        let mut buf = [0u8; 128];
-        // Place ASCII at offset 8
-        buf[8..38].copy_from_slice(b"CDA7N706410107T15   _00000001.");
-        // Place UTF-16LE at offset 48
-        for (i, &b) in b"CDA7N706410107T15".iter().enumerate() {
-            buf[48 + i * 2] = b;
-            buf[48 + i * 2 + 1] = 0;
-        }
-
-        assert!(patch_buffer_occurrences_ascii_and_utf16(&mut buf, orig, spoof));
-        assert_eq!(&buf[8..38], b"YF0W826954803M86Y   _00000001.");
-        for (i, &b) in b"YF0W826954803M86Y".iter().enumerate() {
-            assert_eq!(buf[48 + i * 2], b);
-            assert_eq!(buf[48 + i * 2 + 1], 0);
-        }
     }
 
     #[test]
@@ -1055,7 +1127,10 @@ mod tests {
         mgmt_buf[4..8].copy_from_slice(&84u32.to_le_bytes());
         mgmt_buf[8..12].copy_from_slice(&3u32.to_le_bytes()); // DiskHealthHealthy
         let new_serial = b"YF0W826954803M86Y   ";
-        assert!(!patch_storage_adapter_serial_number(&mut mgmt_buf, new_serial));
+        assert!(!patch_storage_adapter_serial_number(
+            &mut mgmt_buf,
+            new_serial
+        ));
         assert_eq!(&mgmt_buf[8..12], &3u32.to_le_bytes());
     }
 
@@ -1086,51 +1161,61 @@ mod tests {
         buf[48 + 104..48 + 120].copy_from_slice(&orig_nguid);
 
         let new_serial = b"YF0W826954803M86Y   ";
-        assert!(patch_storage_protocol_descriptor_with_seed(
-            &mut buf, new_serial, 0x1234_5678
+        let before = buf;
+        assert!(!patch_storage_protocol_descriptor_with_seed(
+            &mut buf,
+            new_serial,
+            0x1234_5678
         ));
-        // NSZE, NCAP, NUSE must be 100% untouched!
+        // A namespace-shaped response is not an Identify Controller target, even if CNS says 1.
+        assert_eq!(buf, before);
         assert_eq!(&buf[48..56], &lba_bytes);
         assert_eq!(&buf[56..64], &lba_bytes);
         assert_eq!(&buf[64..72], &lba_bytes);
-        // NGUID OUI (first 3 bytes) preserved, extension bytes mutated!
-        assert_eq!(&buf[48 + 104..48 + 107], &[0x00, 0x25, 0x38]);
-        assert_ne!(&buf[48 + 107..48 + 120], &orig_nguid[3..]);
+        assert_eq!(&buf[48 + 104..48 + 120], &orig_nguid);
     }
 
     #[test]
     fn test_unified_17_char_serial_across_all_patchers() {
-        // When `new_serial` from v9 has 16 non-space chars ("YF0W826954803M86    ")
-        // and the factory serial has 17 non-space chars ("CDA7N706410107T15   "),
-        // both `patch_ascii_serial_slice` AND `patch_buffer_occurrences_ascii_and_utf16`
-        // must produce the exact same 17-char serial ("YF0W826954803M86Y   _00000001.")!
-        let orig = b"CDA7N706410107T15   ";
+        // A 16-character v9 serial must be normalized to the factory serial's
+        // 17-character length without changing the namespace suffix.
         let spoof_16 = b"YF0W826954803M86    ";
-
-        let mut s1 = *b"CDA7N706410107T15   _00000001.";
-        let mut s2 = *b"CDA7N706410107T15   _00000001.";
-        assert!(patch_ascii_serial_slice(&mut s1, spoof_16));
-        assert!(patch_buffer_occurrences_ascii_and_utf16(
-            &mut s2, orig, spoof_16
-        ));
-        assert_eq!(&s1, b"YF0W826954803M86Y   _00000001.");
-        assert_eq!(&s1, &s2);
+        let mut serial = *b"CDA7N706410107T15   _00000001.";
+        assert!(patch_ascii_serial_slice(&mut serial, spoof_16));
+        assert_eq!(&serial, b"YF0W826954803M86Y   _00000001.");
     }
 
     #[test]
     fn test_scsi_pass_through_x64_offset_24_vpd80_and_vpd83() {
         let new_serial = b"YF0W826954803M86Y   ";
-        // x64 SCSI_PASS_THROUGH: Length=56 at 0..2, DataBufferOffset=64 at 24..32
-        let mut spt = [0u8; 64 + 64];
-        spt[0..2].copy_from_slice(&56u16.to_le_bytes());
-        spt[24..32].copy_from_slice(&64u64.to_le_bytes());
-        // VPD 0x80 at offset 64: [0x00, 0x80, 0x00, 30, "CDA7N706410107T15   _00000001."]
-        spt[64 + 1] = 0x80;
+        let mut spt = scsi_pass_through(56, 0x12, 1, 0x80);
         spt[64 + 3] = 30;
         spt[64 + 4..64 + 34].copy_from_slice(b"CDA7N706410107T15   _00000001.");
 
+        assert_eq!(
+            classify_ioctl_request(IOCTL_SCSI_PASS_THROUGH, &spt),
+            TAG_SCSI_PASS_THROUGH
+        );
         assert!(patch_scsi_pass_through(&mut spt, new_serial));
         assert_eq!(&spt[64 + 4..64 + 34], b"YF0W826954803M86Y   _00000001.");
+    }
+
+    #[test]
+    fn test_scsi_pass_through_hostile_offsets_never_overflow_or_mutate() {
+        let new_serial = b"YF0W826954803M86Y   ";
+        for offset in [u64::MAX, u64::MAX - 3, 129, 125, 124] {
+            let mut spt = [0xA5u8; 128];
+            spt[0..2].copy_from_slice(&56u16.to_le_bytes());
+            spt[24..32].copy_from_slice(&offset.to_le_bytes());
+            spt[32..40].copy_from_slice(&0u64.to_le_bytes());
+            let before = spt;
+
+            assert!(
+                !patch_scsi_pass_through(&mut spt, new_serial),
+                "hostile offset {offset} must be rejected"
+            );
+            assert_eq!(spt, before, "hostile offset {offset} mutated the buffer");
+        }
     }
 
     #[test]
@@ -1183,34 +1268,23 @@ mod tests {
 
     #[test]
     fn test_patch_storage_protocol_command_nvme_and_ata() {
-        let new_serial = b"CA54N299714909Q56   ";
-        // NVMe Identify Controller via IOCTL_STORAGE_PROTOCOL_COMMAND
-        let mut nvme_cmd = [0u8; 64 + 128];
-        nvme_cmd[8..12].copy_from_slice(&PROTOCOL_TYPE_NVME.to_le_bytes());
-        nvme_cmd[32..36].copy_from_slice(&128u32.to_le_bytes());
-        nvme_cmd[48..52].copy_from_slice(&64u32.to_le_bytes());
-        nvme_cmd[64 + 4..64 + 24].copy_from_slice(b"CDA7N706410107T15   ");
-        nvme_cmd[64 + 24..64 + 64].copy_from_slice(b"HFM001TD3JX013N                         ");
+        let data_offset = 144usize;
+        let mut nvme_cmd = protocol_command(PROTOCOL_TYPE_NVME, 0x06, 1);
         assert!(patch_storage_protocol_command_with_seed(
             &mut nvme_cmd,
-            new_serial,
+            NEW_SERIAL,
             0x1234
         ));
-        assert_eq!(&nvme_cmd[64 + 4..64 + 24], new_serial);
+        assert_eq!(&nvme_cmd[data_offset + 4..data_offset + 24], NEW_SERIAL);
 
-        // ATA Identify via IOCTL_STORAGE_PROTOCOL_COMMAND
-        let mut ata_cmd = [0u8; 64 + 64];
-        ata_cmd[8..12].copy_from_slice(&PROTOCOL_TYPE_ATA.to_le_bytes());
-        ata_cmd[32..36].copy_from_slice(&64u32.to_le_bytes());
-        ata_cmd[48..52].copy_from_slice(&64u32.to_le_bytes());
+        let mut ata_cmd = protocol_command(PROTOCOL_TYPE_ATA, 0xEC, 0);
         assert!(patch_storage_protocol_command_with_seed(
             &mut ata_cmd,
-            new_serial,
+            NEW_SERIAL,
             0x1234
         ));
-        // Word-swapped check: "CA" -> "AC"
-        assert_eq!(ata_cmd[64 + 20], b'A');
-        assert_eq!(ata_cmd[64 + 21], b'C');
+        assert_eq!(ata_cmd[data_offset + 20], b'A');
+        assert_eq!(ata_cmd[data_offset + 21], b'C');
     }
 
     #[test]
@@ -1220,7 +1294,339 @@ mod tests {
         mp[0..4].copy_from_slice(&28u32.to_le_bytes());
         mp[28 + 4..28 + 24].copy_from_slice(b"CDA7N706410107T15   ");
         mp[28 + 24..28 + 64].copy_from_slice(b"HFM001TD3JX013N                         ");
-        assert!(patch_scsi_miniport(&mut mp, new_serial));
-        assert_eq!(&mp[28 + 4..28 + 24], new_serial);
+        assert_eq!(classify_ioctl_request(IOCTL_SCSI_MINIPORT, &mp), TAG_NONE);
+        let before = mp;
+        assert!(!patch_ioctl_output_by_tag(TAG_NONE, &mut mp, new_serial, 0));
+        assert_eq!(mp, before);
+    }
+
+    #[test]
+    fn test_storage_protocol_command_true_ata_abi_and_non_identify_canary() {
+        let data_offset = 144usize;
+        let mut cmd = protocol_command(PROTOCOL_TYPE_ATA, 0x25, 0);
+        cmd[32..36].copy_from_slice(&64u32.to_le_bytes());
+        cmd[48..52].copy_from_slice(&64u32.to_le_bytes());
+        cmd[80 + 20..80 + 40].copy_from_slice(b"HEADER-CANARY-123456");
+        let before = cmd.clone();
+        assert!(!patch_storage_protocol_command_with_seed(
+            &mut cmd, NEW_SERIAL, 0x1234
+        ));
+        assert_eq!(cmd, before);
+
+        cmd[86] = 0xEC;
+        let header_before = cmd[..data_offset].to_vec();
+        assert!(patch_storage_protocol_command_with_seed(
+            &mut cmd, NEW_SERIAL, 0x1234
+        ));
+        assert_eq!(&cmd[..data_offset], header_before.as_slice());
+        let mut expected = [0u8; 20];
+        write_ata_word_swapped(&mut expected, NEW_SERIAL);
+        assert_eq!(&cmd[data_offset + 20..data_offset + 40], &expected);
+    }
+
+    #[test]
+    fn test_ata_pass_through_identify_true_abi_x64_and_wow64() {
+        let new_serial = b"S4EVNF0M123456A     ";
+        for struct_len in [48u16, 40u16] {
+            let mut buf = vec![0u8; 64 + 512];
+            buf[0..2].copy_from_slice(&struct_len.to_le_bytes());
+            buf[8..12].copy_from_slice(&512u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+            if struct_len == 40 {
+                buf[20..24].copy_from_slice(&64u32.to_le_bytes());
+                buf[32 + 6] = 0xEC;
+            } else {
+                buf[24..32].copy_from_slice(&64u64.to_le_bytes());
+                buf[40 + 6] = 0xEC;
+            }
+            buf[64 + 20..64 + 40].copy_from_slice(b"CDA7N706410107T15   ");
+            let header_before = buf[..64].to_vec();
+
+            assert_eq!(
+                classify_ioctl_request(IOCTL_ATA_PASS_THROUGH, &buf),
+                TAG_ATA_PASS_THROUGH
+            );
+            assert!(patch_ata_pass_through(&mut buf, new_serial));
+            assert_eq!(&buf[..64], header_before.as_slice());
+            let mut expected = [0u8; 20];
+            write_ata_word_swapped(&mut expected, new_serial);
+            assert_eq!(&buf[64 + 20..64 + 40], &expected);
+        }
+    }
+
+    #[test]
+    fn test_ata_pass_through_non_identify_and_zero_transfer_are_untouched() {
+        let new_serial = b"S4EVNF0M123456A     ";
+        for struct_len in [48u16, 40u16] {
+            let mut buf = vec![0u8; 64 + 512];
+            buf[0..2].copy_from_slice(&struct_len.to_le_bytes());
+            buf[8..12].copy_from_slice(&512u32.to_le_bytes());
+            if struct_len == 40 {
+                buf[20..24].copy_from_slice(&64u32.to_le_bytes());
+                buf[32 + 6] = 0x25;
+            } else {
+                buf[24..32].copy_from_slice(&64u64.to_le_bytes());
+                buf[40 + 6] = 0x25;
+            }
+            buf[64 + 20..64 + 40].copy_from_slice(b"CDA7N706410107T15   ");
+            assert_eq!(
+                classify_ioctl_request(IOCTL_ATA_PASS_THROUGH, &buf),
+                TAG_NONE
+            );
+            let before = buf.clone();
+            assert!(!patch_ata_pass_through(&mut buf, new_serial));
+            assert_eq!(buf, before);
+        }
+
+        let mut timeout_only = vec![0u8; 64 + 512];
+        timeout_only[0..2].copy_from_slice(&48u16.to_le_bytes());
+        timeout_only[8..12].copy_from_slice(&0u32.to_le_bytes());
+        timeout_only[12..16].copy_from_slice(&512u32.to_le_bytes());
+        timeout_only[24..32].copy_from_slice(&64u64.to_le_bytes());
+        timeout_only[40 + 6] = 0xEC;
+        timeout_only[64 + 20..64 + 40].copy_from_slice(b"CDA7N706410107T15   ");
+        assert_eq!(
+            classify_ioctl_request(IOCTL_ATA_PASS_THROUGH, &timeout_only),
+            TAG_NONE
+        );
+        let before = timeout_only.clone();
+        assert!(!patch_ata_pass_through(&mut timeout_only, new_serial));
+        assert_eq!(timeout_only, before);
+
+        for invalid_len in [32u16, 39, 41, 47, 49] {
+            let mut invalid = timeout_only.clone();
+            invalid[0..2].copy_from_slice(&invalid_len.to_le_bytes());
+            invalid[8..12].copy_from_slice(&512u32.to_le_bytes());
+            assert_eq!(
+                classify_ioctl_request(IOCTL_ATA_PASS_THROUGH, &invalid),
+                TAG_NONE
+            );
+            let before = invalid.clone();
+            assert!(!patch_ata_pass_through(&mut invalid, new_serial));
+            assert_eq!(invalid, before);
+        }
+    }
+
+    #[test]
+    fn test_protocol_command_requires_exact_nvme_identify_controller() {
+        let valid = protocol_command(PROTOCOL_TYPE_NVME, 0x06, 1);
+        assert_eq!(
+            classify_ioctl_request(IOCTL_STORAGE_PROTOCOL_COMMAND, &valid),
+            TAG_STORAGE_PROTOCOL_COMMAND
+        );
+
+        for (opcode, cns) in [(0x00, 1), (0x06, 0), (0x06, 2)] {
+            let mut request = protocol_command(PROTOCOL_TYPE_NVME, opcode, cns);
+            assert_eq!(
+                classify_ioctl_request(IOCTL_STORAGE_PROTOCOL_COMMAND, &request),
+                TAG_NONE,
+                "opcode={opcode:#x} cns={cns} must not be tagged"
+            );
+            let before = request.clone();
+            assert!(!patch_storage_protocol_command_with_seed(
+                &mut request,
+                NEW_SERIAL,
+                0x1234
+            ));
+            assert_eq!(request, before);
+        }
+
+        let mut patched = valid;
+        assert!(patch_storage_protocol_command_with_seed(
+            &mut patched,
+            NEW_SERIAL,
+            0x1234
+        ));
+        assert_eq!(&patched[148..168], NEW_SERIAL);
+    }
+
+    #[test]
+    fn test_protocol_command_ata_requires_identify_and_full_transfer() {
+        let valid = protocol_command(PROTOCOL_TYPE_ATA, 0xEC, 0);
+        assert_eq!(
+            classify_ioctl_request(IOCTL_STORAGE_PROTOCOL_COMMAND, &valid),
+            TAG_STORAGE_PROTOCOL_COMMAND
+        );
+
+        let mut non_identify = protocol_command(PROTOCOL_TYPE_ATA, 0x25, 0);
+        assert_eq!(
+            classify_ioctl_request(IOCTL_STORAGE_PROTOCOL_COMMAND, &non_identify),
+            TAG_NONE
+        );
+        let before = non_identify.clone();
+        assert!(!patch_storage_protocol_command(
+            &mut non_identify,
+            NEW_SERIAL
+        ));
+        assert_eq!(non_identify, before);
+
+        let mut short_transfer = valid;
+        short_transfer[36..40].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(
+            classify_ioctl_request(IOCTL_STORAGE_PROTOCOL_COMMAND, &short_transfer),
+            TAG_NONE
+        );
+        let before = short_transfer.clone();
+        assert!(!patch_storage_protocol_command(
+            &mut short_transfer,
+            NEW_SERIAL
+        ));
+        assert_eq!(short_transfer, before);
+    }
+
+    #[test]
+    fn test_smart_requires_identify_device_input_and_complete_sector() {
+        let mut input = [0u8; 24];
+        input[0..4].copy_from_slice(&512u32.to_le_bytes());
+        input[10] = 0xEC;
+        assert_eq!(
+            classify_ioctl_request(SMART_RCV_DRIVE_DATA, &input),
+            TAG_SMART_RCV_DRIVE_DATA
+        );
+
+        input[10] = 0x25;
+        assert_eq!(
+            classify_ioctl_request(SMART_RCV_DRIVE_DATA, &input),
+            TAG_NONE
+        );
+        input[10] = 0xEC;
+        input[0..4].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(
+            classify_ioctl_request(SMART_RCV_DRIVE_DATA, &input),
+            TAG_NONE
+        );
+
+        let mut output = [0u8; 528];
+        output[0..4].copy_from_slice(&512u32.to_le_bytes());
+        output[36..56].copy_from_slice(b"CDA7N706410107T15   ");
+        let tag = classify_ioctl_request(SMART_RCV_DRIVE_DATA, &{
+            let mut valid = [0u8; 24];
+            valid[0..4].copy_from_slice(&512u32.to_le_bytes());
+            valid[10] = 0xEC;
+            valid
+        });
+        assert!(patch_ioctl_output_by_tag(tag, &mut output, NEW_SERIAL, 0));
+        let mut expected = [0u8; 20];
+        write_ata_word_swapped(&mut expected, NEW_SERIAL);
+        assert_eq!(&output[36..56], &expected);
+
+        let mut short = [0xA5u8; 527];
+        short[0..4].copy_from_slice(&512u32.to_le_bytes());
+        let before = short;
+        assert!(!patch_smart_rcv_drive_data(&mut short, NEW_SERIAL));
+        assert_eq!(short, before);
+    }
+
+    #[test]
+    fn test_scsi_pass_through_requires_inquiry_evpd_exact_page_and_abi() {
+        for struct_len in [56u16, 44] {
+            for page in [0x80u8, 0x83] {
+                let mut request = scsi_pass_through(struct_len, 0x12, 1, page);
+                assert_eq!(
+                    classify_ioctl_request(IOCTL_SCSI_PASS_THROUGH, &request),
+                    TAG_SCSI_PASS_THROUGH
+                );
+                assert!(patch_scsi_pass_through(&mut request, NEW_SERIAL));
+            }
+
+            for (opcode, evpd, page) in [
+                (0x00, 1, 0x80),
+                (0x12, 0, 0x80),
+                (0x12, 1, 0x00),
+                (0x12, 1, 0x81),
+            ] {
+                let mut request = scsi_pass_through(struct_len, opcode, evpd, page);
+                assert_eq!(
+                    classify_ioctl_request(IOCTL_SCSI_PASS_THROUGH, &request),
+                    TAG_NONE,
+                    "non-target CDB must not be tagged"
+                );
+                let before = request.clone();
+                assert!(!patch_scsi_pass_through(&mut request, NEW_SERIAL));
+                assert_eq!(request, before);
+            }
+        }
+
+        for invalid_len in [32u16, 39, 40, 41, 47, 48, 55, 57] {
+            let mut request = scsi_pass_through(56, 0x12, 1, 0x80);
+            request[0..2].copy_from_slice(&invalid_len.to_le_bytes());
+            assert_eq!(
+                classify_ioctl_request(IOCTL_SCSI_PASS_THROUGH, &request),
+                TAG_NONE
+            );
+            let before = request.clone();
+            assert!(!patch_scsi_pass_through(&mut request, NEW_SERIAL));
+            assert_eq!(request, before);
+        }
+    }
+
+    #[test]
+    fn test_protocol_specific_query_requires_identify_controller_cns() {
+        for (data_type, cns, expected) in [
+            (1, 1, TAG_STORAGE_PROTOCOL_DESCRIPTOR),
+            (1, 0, TAG_NONE),
+            (2, 1, TAG_NONE),
+        ] {
+            let mut input = [0u8; 48];
+            input[0..4].copy_from_slice(&STORAGE_DEVICE_PROTOCOL_SPECIFIC_PROPERTY.to_le_bytes());
+            input[8..12].copy_from_slice(&PROTOCOL_TYPE_NVME.to_le_bytes());
+            input[12..16].copy_from_slice(&(data_type as u32).to_le_bytes());
+            input[16..20].copy_from_slice(&(cns as u32).to_le_bytes());
+            assert_eq!(
+                classify_ioctl_request(IOCTL_STORAGE_QUERY_PROPERTY, &input),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn test_unverifiable_miniport_and_inquiry_requests_are_not_tagged() {
+        let input = [0xA5u8; 256];
+        for ioctl in [IOCTL_SCSI_MINIPORT, IOCTL_SCSI_GET_INQUIRY_DATA] {
+            assert_eq!(classify_ioctl_request(ioctl, &input), TAG_NONE);
+            let mut output = input;
+            let before = output;
+            assert!(!patch_ioctl_output_by_tag(
+                TAG_NONE,
+                &mut output,
+                NEW_SERIAL,
+                0
+            ));
+            assert_eq!(output, before);
+        }
+    }
+
+    #[test]
+    fn test_storage_adapter_serial_rejects_invalid_utf16_and_short_buffers() {
+        for length in [16usize, 263] {
+            let mut buf = vec![0xA5u8; length];
+            let before = buf.clone();
+            assert!(!patch_storage_adapter_serial_number(&mut buf, NEW_SERIAL));
+            assert_eq!(buf, before);
+        }
+
+        let mut unpaired = [0u8; 264];
+        unpaired[0..4].copy_from_slice(&264u32.to_le_bytes());
+        unpaired[4..8].copy_from_slice(&264u32.to_le_bytes());
+        unpaired[8..10].copy_from_slice(&0xD800u16.to_le_bytes());
+        let before = unpaired;
+        assert!(!patch_storage_adapter_serial_number(
+            &mut unpaired,
+            NEW_SERIAL
+        ));
+        assert_eq!(unpaired, before);
+
+        let mut unterminated = [0u8; 264];
+        unterminated[0..4].copy_from_slice(&264u32.to_le_bytes());
+        unterminated[4..8].copy_from_slice(&264u32.to_le_bytes());
+        for index in 0..128 {
+            unterminated[8 + index * 2] = b'A';
+        }
+        let before = unterminated;
+        assert!(!patch_storage_adapter_serial_number(
+            &mut unterminated,
+            NEW_SERIAL
+        ));
+        assert_eq!(unterminated, before);
     }
 }
