@@ -24,6 +24,11 @@ jobs:
           targets: x86_64-unknown-uefi,x86_64-pc-windows-msvc
           components: clippy,rustfmt
 
+      - name: Configure MSVC x64 Build Tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Check Formatting of Hardened Rust Modules
         run: rustfmt --edition 2021 --check src/smbios.rs src/patch.rs src/spoof_disk.rs src/win_disk_patch.rs src/spoof_net.rs driver/src/lib.rs
 
