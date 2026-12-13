@@ -744,3 +744,4 @@ foreach ($needle in @(
 
 if ($script:Failures -gt 0) { exit 1 }
 Write-Host "Discovery tests: OK"
+exit 0
